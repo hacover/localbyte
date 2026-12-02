@@ -1,7 +1,9 @@
 # localbyte architecture
 
 **Date:** 2026-12-02  
-**Status:** Recommendations for the remaining v1 slices, not an implementation or change to approved requirements.
+**Status:** Deferred, unapproved recommendations. Revisit after implementing more vertical slices; do not treat these documents as implementation requirements.
+
+The approved architecture remains one Rust daemon per workstation, local TOML configuration, no database or central server, a Rust in-container runner, and an embedded TypeScript/Preact UI. Continue the roadmap using confirmed requirements and only the refinements needed for each slice. Broader recommendations below require a later review before adoption.
 
 ## Overview
 

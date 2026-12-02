@@ -111,7 +111,7 @@ impl Backend for Fake {
         }
         Ok(s.clone())
     }
-    fn preflight(&self, _: &Container) -> Result<(), String> {
+    fn preflight(&self, _: &Container, _: &localbyte_protocol::Launch) -> Result<(), String> {
         if self.conflict.load(Ordering::SeqCst) {
             Err("occupied port / unmanaged server".into())
         } else {
@@ -142,6 +142,124 @@ fn wait(m: &Arc<Manager>, id: &str) -> localbyte::operations::Operation {
     }
 }
 #[test]
+fn inventory_groups_and_launch_revalidation() {
+    let f = Fixture::new();
+    let root = f._dir.path();
+    let put = |name: &str| std::fs::write(root.join(name), b"GGUF fake").unwrap();
+    put("split-00001-of-00002.gguf");
+    put("split-00002-of-00002.gguf");
+    put("missing-00001-of-00002.gguf");
+    put("bad-00000-of-00001.gguf");
+    put("mixed-00001-of-00001.gguf");
+    put("mixed-00002-of-00002.gguf");
+    put("malformed-00001-of-00001.gguf");
+    put("malformed-00002-of-xxxxx.gguf");
+    put("odd-1-of-2.gguf");
+    put("empty-00001-of-00002.gguf");
+    std::fs::write(root.join("empty-00002-of-00002.gguf"), b"").unwrap();
+    std::os::unix::fs::symlink("model.gguf", root.join("alias.gguf")).unwrap();
+    std::os::unix::fs::symlink("/etc", root.join("outside")).unwrap();
+    let models = localbyte::models::inventory(&f.config.environment).unwrap();
+    assert_eq!(models.len(), 2, "{models:?}");
+    let group = models.iter().find(|m| m.files.len() == 2).unwrap();
+    let launch = f
+        .config
+        .environment
+        .launch_selection("installed", &group.id)
+        .unwrap();
+    assert_eq!(
+        launch.args.last().unwrap(),
+        "/workspace/models/split-00001-of-00002.gguf"
+    );
+    std::fs::remove_file(root.join("split-00002-of-00002.gguf")).unwrap();
+    assert!(
+        f.config
+            .environment
+            .launch_selection("installed", &group.id)
+            .is_err()
+    );
+    let id = localbyte::models::model_id("model.gguf");
+    std::fs::remove_file(root.join("model.gguf")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", root.join("model.gguf")).unwrap();
+    assert!(
+        f.config
+            .environment
+            .launch_selection("installed", &id)
+            .is_err()
+    );
+    assert!(
+        f.config
+            .environment
+            .launch_selection("/bin/sh", &id)
+            .is_err()
+    );
+}
+#[test]
+fn switching_versions_models_failure_busy_and_reconnect() {
+    use localbyte::operations::Selection;
+    let mut f = Fixture::new();
+    std::fs::write(f._dir.path().join("second.gguf"), b"fake").unwrap();
+    let mut second = f.config.environment.versions[0].clone();
+    second.id = "second".into();
+    second.executable = "/fake/second-server".into();
+    second.args = vec!["--different-literal".into()];
+    second.env.clear();
+    second.working_directory = "/fake".into();
+    f.config.environment.versions.push(second);
+    f.config.environment.startup_timeout_secs = 1;
+    f.config.validate().unwrap();
+    let fake = Fake::new();
+    let m = Manager::new(f.config.clone(), fake.clone());
+    let op = m.submit("start").unwrap();
+    assert_eq!(wait(&m, &op.id).state, "succeeded");
+    let select = Selection {
+        version: "second".into(),
+        model: localbyte::models::model_id("second.gguf"),
+    };
+    assert!(
+        m.submit_selection(
+            "start",
+            Some(Selection {
+                version: "/bin/sh".into(),
+                model: select.model.clone()
+            })
+        )
+        .is_err()
+    );
+    assert_eq!(fake.status.lock().unwrap().generation, 1);
+    let op = m.submit_selection("start", Some(select.clone())).unwrap();
+    assert_eq!(wait(&m, &op.id).state, "succeeded");
+    let s = m.snapshot();
+    assert_eq!(s.active.unwrap().version, "second");
+    assert_eq!(s.requested.unwrap().model, select.model);
+    let state = fake.status.lock().unwrap().clone();
+    assert_eq!(state.generation, 2);
+    let l = state.launch.unwrap();
+    assert_eq!(l.executable, "/fake/second-server");
+    assert_eq!(l.cwd, "/fake");
+    assert_eq!(&l.args[..1], &["--different-literal"]);
+    assert_eq!(l.env.len(), 1, "no per-version defaults merged, only nonce");
+    let reconnect = Manager::new(f.config.clone(), fake.clone());
+    assert_eq!(reconnect.snapshot().active.unwrap().version, "second");
+    assert_eq!(fake.status.lock().unwrap().generation, 2);
+    fake.health.store(false, Ordering::SeqCst);
+    let op = m.submit("start").unwrap();
+    assert!(
+        m.submit_selection("start", Some(select))
+            .unwrap_err()
+            .contains("busy")
+    );
+    let during = m.snapshot();
+    assert!(during.active.is_none());
+    assert_eq!(wait(&m, &op.id).state, "failed");
+    let after = m.snapshot();
+    assert_eq!(after.server, "stopped");
+    assert!(after.active.is_none());
+    assert!(after.operation.unwrap().error.is_some());
+    assert_eq!(fake.status.lock().unwrap().generation, 3, "no rollback");
+    assert!(fake.running.load(Ordering::SeqCst));
+}
+#[test]
 fn config_validation_and_model_containment() {
     let f = Fixture::new();
     let mut c;
@@ -151,7 +269,7 @@ fn config_validation_and_model_containment() {
     assert_eq!(defaults.environment.startup_timeout_secs, 300);
     for flag in ["-m", "--model=/tmp/x", "-m/tmp/x"] {
         c = f.config.clone();
-        c.environment.args.push(flag.into());
+        c.environment.versions[0].args.push(flag.into());
         assert!(c.validate().is_err());
     }
     for model in ["../model.gguf", "/tmp/model.gguf", "x.txt", "./model.gguf"] {
@@ -159,6 +277,22 @@ fn config_validation_and_model_containment() {
         c.environment.model = model.into();
         assert!(c.validate().is_err());
     }
+    c = f.config.clone();
+    c.environment
+        .versions
+        .push(c.environment.versions[0].clone());
+    assert!(c.validate().is_err(), "duplicate version IDs");
+    c = f.config.clone();
+    c.environment.versions.clear();
+    assert!(c.validate().is_err(), "versions required");
+    c = f.config.clone();
+    c.environment.versions[0].working_directory = "relative".into();
+    assert!(c.validate().is_err());
+    c = f.config.clone();
+    c.environment.versions[0]
+        .env
+        .insert(localbyte::config::LAUNCH_ID.into(), "spoof".into());
+    assert!(c.validate().is_err());
     c = f.config.clone();
     c.environment.health_url = "http://example.org:8080/health".into();
     assert!(c.validate().is_err());
@@ -195,14 +329,17 @@ fn start_ready_reconnect_stop_leaves_container_and_direct_launch_contract() {
     assert_eq!(launch.args.last().unwrap(), "/workspace/models/model.gguf");
     let mut env = launch.env.clone();
     assert_eq!(env.remove(localbyte::config::LAUNCH_ID).unwrap().len(), 32);
-    assert_eq!(env, f.config.environment.env);
-    assert_eq!(launch.cwd, f.config.environment.working_directory);
+    assert_eq!(env, f.config.environment.versions[0].env);
+    assert_eq!(
+        launch.cwd,
+        f.config.environment.versions[0].working_directory
+    );
     let reconnected = Manager::new(f.config.clone(), fake.clone());
     assert_eq!(reconnected.snapshot().server, "ready");
     assert_eq!(fake.status.lock().unwrap().generation, 1);
     let op = reconnected.submit("start").unwrap();
-    assert_eq!(wait(&reconnected, &op.id).state, "failed");
-    assert_eq!(fake.status.lock().unwrap().generation, 1);
+    assert_eq!(wait(&reconnected, &op.id).state, "succeeded");
+    assert_eq!(fake.status.lock().unwrap().generation, 2);
     let op = reconnected.submit("stop").unwrap();
     assert_eq!(wait(&reconnected, &op.id).state, "succeeded");
     assert_eq!(reconnected.snapshot().server, "stopped");
@@ -303,6 +440,41 @@ fn successful_health_from_fake_http_server_still_requires_owned_liveness() {
     server.join().unwrap();
 }
 #[tokio::test]
+async fn api_switch_and_failed_load_do_not_restore_previous_selection() {
+    let mut f = Fixture::new();
+    let mut second = f.config.environment.versions[0].clone();
+    second.id = "second".into();
+    f.config.environment.versions.push(second);
+    f.config.environment.startup_timeout_secs = 1;
+    let fake = Fake::new();
+    let manager = Manager::new(f.config, fake.clone());
+    let app = api::router(manager.clone());
+    let request = |version: &str| {
+        Request::builder().method("POST")
+        .uri("/api/v1/local/environments/llama-main/start")
+        .header("host", "localhost:9140").header("content-type", "application/json")
+        .header("x-localbyte-request", "1")
+        .body(Body::from(serde_json::json!({"version":version,"model":localbyte::models::model_id("model.gguf")}).to_string())).unwrap()
+    };
+    for (i, version) in ["installed", "second"].into_iter().enumerate() {
+        let r = app.clone().oneshot(request(version)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(wait(&manager, &(i + 1).to_string()).state, "succeeded");
+        assert_eq!(manager.snapshot().active.unwrap().version, version);
+    }
+    fake.health.store(false, Ordering::SeqCst);
+    let r = app.clone().oneshot(request("installed")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    let r = app.oneshot(request("second")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(wait(&manager, "3").state, "failed");
+    let s = manager.snapshot();
+    assert_eq!(s.server, "stopped");
+    assert!(s.active.is_none());
+    assert_eq!(s.requested.unwrap().version, "installed");
+    assert_eq!(fake.status.lock().unwrap().generation, 3);
+}
+#[tokio::test]
 async fn http_guards_inputs_operations_and_embedded_assets() {
     let f = Fixture::new();
     let fake = Fake::new();
@@ -355,6 +527,18 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
         assert!(r.headers().get("access-control-allow-origin").is_none());
     }
     let path = "/api/v1/local/environments/llama-main/start";
+    for input in [
+        r#"{"version":"unknown","model":"anything"}"#,
+        r#"{"version":"installed","model":"../../etc/passwd"}"#,
+        r#"{"version":"installed"}"#,
+    ] {
+        let r = app
+            .clone()
+            .oneshot(req("POST", path, "localhost:9140", None, true, input))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let r = app
         .clone()
         .oneshot(req(
@@ -402,7 +586,7 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
             "localhost:9140",
             Some("http://localhost:9140"),
             true,
-            "{}",
+            &serde_json::json!({"version":"installed", "model": localbyte::models::model_id("model.gguf")}).to_string(),
         ))
         .await
         .unwrap();

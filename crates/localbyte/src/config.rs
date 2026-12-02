@@ -33,17 +33,23 @@ pub struct Environment {
     pub models_container_path: String,
     pub model: String,
     pub version: String,
-    pub executable: String,
-    pub working_directory: String,
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub versions: Vec<Version>,
     pub health_url: String,
     pub inference_port: u16,
     #[serde(default = "startup_default")]
     pub startup_timeout_secs: u64,
     #[serde(default = "stop_default")]
     pub stop_timeout_secs: u64,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    pub id: String,
+    pub executable: String,
+    pub working_directory: String,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 fn startup_default() -> u64 {
     300
@@ -96,8 +102,6 @@ impl Config {
             &e.compose_file,
             &e.models_host_path,
             &e.models_container_path,
-            &e.executable,
-            &e.working_directory,
             &self.runner_binary,
         ] {
             if !absolute(p) {
@@ -122,28 +126,35 @@ impl Config {
         {
             return Err("health_url must be http://127.0.0.1:inference_port/health".into());
         }
-        if e.args.iter().any(|a| {
-            a.contains('\0')
-                || a == "-m"
-                || a.starts_with("-m=")
-                || a.starts_with("--model")
-                || (a.starts_with("-m") && !a.starts_with("--"))
-        }) {
-            return Err("model flags are reserved; configure model instead".into());
+        let mut ids = std::collections::BTreeSet::new();
+        if e.versions.is_empty() {
+            return Err("at least one version required".into());
         }
-        if e.env.iter().any(|(k, v)| {
-            k == LAUNCH_ID || k.is_empty() || k.contains(['=', '\0']) || v.contains('\0')
-        }) {
-            return Err("invalid environment".into());
+        for v in &e.versions {
+            if !identifier(&v.id)
+                || !ids.insert(&v.id)
+                || !absolute(&v.executable)
+                || !absolute(&v.working_directory)
+            {
+                return Err("invalid/duplicate version or non-absolute executable/cwd".into());
+            }
+            if v.args.iter().any(|a| {
+                a.contains('\0')
+                    || a == "-m"
+                    || a.starts_with("-m=")
+                    || a.starts_with("--model")
+                    || (a.starts_with("-m") && !a.starts_with("--"))
+            }) {
+                return Err("model flags are reserved; configure model instead".into());
+            }
+            if v.env.iter().any(|(k, v)| {
+                k == LAUNCH_ID || k.is_empty() || k.contains(['=', '\0']) || v.contains('\0')
+            }) {
+                return Err("invalid environment".into());
+            }
+            e.launch_selection(&v.id, &crate::models::model_id(&e.model))?;
         }
-        let launch = e.launch()?;
-        if serde_json::to_vec(&launch)
-            .map_err(|e| e.to_string())?
-            .len()
-            > 8064
-        {
-            return Err("launch exceeds runner limit".into());
-        }
+        e.launch()?;
         if !Path::new(&e.compose_file).is_file() || !Path::new(&self.runner_binary).is_file() {
             return Err("Compose file/runner binary missing".into());
         }
@@ -152,44 +163,45 @@ impl Config {
     }
 }
 impl Environment {
-    pub fn model_paths(&self) -> Result<(std::path::PathBuf, String), String> {
-        let relative = Path::new(&self.model);
-        if relative.as_os_str().is_empty()
-            || relative
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-            || relative.extension().and_then(|s| s.to_str()) != Some("gguf")
-        {
-            return Err("model must be a relative .gguf path without traversal".into());
-        }
-        let root = std::fs::canonicalize(&self.models_host_path).map_err(|e| e.to_string())?;
-        let file = std::fs::canonicalize(root.join(relative)).map_err(|e| e.to_string())?;
-        if !file.starts_with(&root) || !file.is_file() {
-            return Err("model escapes root or is not a file".into());
-        }
-        // Reject symlink aliases altogether: container and host must resolve the same file.
-        if file != root.join(relative) {
-            return Err("model symlink aliases are unsupported".into());
-        }
-        Ok((
-            file,
-            Path::new(&self.models_container_path)
-                .join(relative)
-                .to_string_lossy()
-                .into_owned(),
-        ))
-    }
     pub fn launch(&self) -> Result<localbyte_protocol::Launch, String> {
-        let (_, model) = self.model_paths()?;
-        let mut args = self.args.clone();
-        args.extend(["--model".into(), model]);
-        Ok(localbyte_protocol::Launch {
-            executable: self.executable.clone(),
+        self.launch_selection(&self.version, &crate::models::model_id(&self.model))
+    }
+    pub fn launch_selection(
+        &self,
+        version: &str,
+        model_id: &str,
+    ) -> Result<localbyte_protocol::Launch, String> {
+        let v = self
+            .versions
+            .iter()
+            .find(|v| v.id == version)
+            .ok_or("unknown configured version")?;
+        let model = crate::models::inventory(self)?
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .ok_or("unknown/unavailable model")?;
+        let model_path = Path::new(&self.models_container_path)
+            .join(&model.path)
+            .to_string_lossy()
+            .into_owned();
+        let mut args = v.args.clone();
+        args.extend(["--model".into(), model_path]);
+        let launch = localbyte_protocol::Launch {
+            executable: v.executable.clone(),
             args,
-            env: self.env.clone(),
-            cwd: self.working_directory.clone(),
-            version: self.version.clone(),
-            model: self.model.clone(),
-        })
+            env: v.env.clone(),
+            cwd: v.working_directory.clone(),
+            version: version.into(),
+            model: model.id,
+        };
+        // Reserve room for the daemon's launch nonce within the runner's 8 KiB limit.
+        if serde_json::to_vec(&launch)
+            .map_err(|e| e.to_string())?
+            .len()
+            > 8064
+        {
+            return Err("launch exceeds runner limit".into());
+        }
+        Ok(launch)
     }
 }

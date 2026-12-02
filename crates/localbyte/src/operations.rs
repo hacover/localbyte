@@ -21,12 +21,23 @@ pub struct Operation {
     pub state: String,
     pub error: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub version: String,
+    pub model: String,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub node: String,
     pub environment: String,
     pub version: String,
     pub model: String,
+    pub requested: Option<Selection>,
+    pub active: Option<Selection>,
+    pub versions: Vec<String>,
+    pub models: Vec<crate::models::Model>,
+    pub inventory_error: Option<String>,
     pub container: String,
     pub server: String,
     pub busy: bool,
@@ -56,6 +67,11 @@ impl Manager {
             environment: e.id.clone(),
             version: e.version.clone(),
             model: e.model.clone(),
+            requested: None,
+            active: None,
+            versions: e.versions.iter().map(|v| v.id.clone()).collect(),
+            models: vec![],
+            inventory_error: None,
             container: "unknown".into(),
             server: "unknown".into(),
             busy: false,
@@ -79,7 +95,29 @@ impl Manager {
         Ok(Gate(self.clone()))
     }
     pub fn submit(self: &Arc<Self>, action: &str) -> Result<Operation, String> {
+        self.submit_selection(action, None)
+    }
+    pub fn submit_selection(
+        self: &Arc<Self>,
+        action: &str,
+        selection: Option<Selection>,
+    ) -> Result<Operation, String> {
         let gate = self.acquire()?;
+        if !matches!(action, "start" | "stop") {
+            return Err("invalid action".into());
+        }
+        let selected = if action == "start" {
+            let selected = selection.unwrap_or_else(|| Selection {
+                version: self.config.environment.version.clone(),
+                model: crate::models::model_id(&self.config.environment.model),
+            });
+            self.config
+                .environment
+                .launch_selection(&selected.version, &selected.model)?;
+            Some(selected)
+        } else {
+            None
+        };
         let op = Operation {
             id: self.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
             action: action.into(),
@@ -102,6 +140,10 @@ impl Manager {
             }
             .into();
             s.error = None;
+            s.active = None;
+            if selected.is_some() {
+                s.requested = selected.clone();
+            }
             s.operation = Some(op.clone());
         }
         let manager = self.clone();
@@ -109,7 +151,7 @@ impl Manager {
         let start = action == "start";
         thread::spawn(move || {
             let result = if start {
-                manager.start()
+                manager.start(selected.as_ref().unwrap())
             } else {
                 manager.stop()
             };
@@ -149,8 +191,20 @@ impl Manager {
             s.server = "unknown".into();
             s.error = Some(error);
             s.runner = None;
+            s.active = None;
         }
+        let inventory = crate::models::inventory(&self.config.environment);
         let mut s = self.snapshot.lock().unwrap().clone();
+        match inventory {
+            Ok(models) => {
+                s.models = models;
+                s.inventory_error = None;
+            }
+            Err(e) => {
+                s.models.clear();
+                s.inventory_error = Some(e);
+            }
+        }
         s.busy = self.busy.load(Ordering::Acquire);
         s
     }
@@ -158,6 +212,17 @@ impl Manager {
         let mut s = self.snapshot.lock().unwrap();
         s.container = container.into();
         s.server = server.into();
+        s.active = if server == "ready" {
+            runner
+                .as_ref()
+                .and_then(|r| r.launch.as_ref())
+                .map(|l| Selection {
+                    version: l.version.clone(),
+                    model: l.model.clone(),
+                })
+        } else {
+            None
+        };
         s.runner = runner;
         s.error = None;
     }
@@ -165,7 +230,16 @@ impl Manager {
         if s.state != "running" || s.pid.is_none() {
             return Ok(false);
         }
-        let expected = self.config.environment.launch()?;
+        let Some(launch) = s.launch.as_ref() else {
+            return Ok(false);
+        };
+        let Ok(expected) = self
+            .config
+            .environment
+            .launch_selection(&launch.version, &launch.model)
+        else {
+            return Ok(false);
+        };
         if s.launch.as_ref().is_none_or(|l| {
             let mut actual = l.clone();
             actual.env.remove(crate::config::LAUNCH_ID);
@@ -202,8 +276,8 @@ impl Manager {
         self.record("running", server, Some(status.clone()));
         Ok(())
     }
-    fn start(&self) -> Result<(), String> {
-        let result = self.start_inner();
+    fn start(&self, selected: &Selection) -> Result<(), String> {
+        let result = self.start_inner(selected);
         if result.is_err() {
             // Re-observe rather than claiming failure implies stopped. A transport/cleanup failure stays unknown.
             if self.observe().is_err() {
@@ -212,9 +286,9 @@ impl Manager {
         }
         result
     }
-    fn start_inner(&self) -> Result<(), String> {
+    fn start_inner(&self, selected: &Selection) -> Result<(), String> {
         let e = &self.config.environment;
-        let mut launch = e.launch()?;
+        let mut launch = e.launch_selection(&selected.version, &selected.model)?;
         // Attribute an uncertain start reply to this attempt, not merely the same model/version.
         let mut nonce = [0u8; 16];
         std::io::Read::read_exact(
@@ -229,14 +303,18 @@ impl Manager {
         let c = self.backend.container(true)?;
         self.record("running", "starting", None);
         self.backend.connect(&c, true)?;
-        let before = self.backend.request(&c, Command::Status)?;
-        if before.pid.is_some() || !matches!(before.state.as_str(), "stopped" | "error") {
-            return Err(
-                "runner already has a workload or unresolved ownership; stop explicitly first"
-                    .into(),
-            );
+        let mut before = self.backend.request(&c, Command::Status)?;
+        if before.pid.is_some() && before.state == "running" {
+            self.record("running", "stopping", Some(before));
+            self.stop_confirmed(&c)?;
+            before = self.backend.request(&c, Command::Status)?;
         }
-        self.backend.preflight(&c)?;
+        if before.pid.is_some() || !matches!(before.state.as_str(), "stopped" | "error") {
+            return Err("runner has unresolved ownership; replacement refused".into());
+        }
+        // Revalidate after stopping: selection/mounts may have changed since submission.
+        e.launch_selection(&selected.version, &selected.model)?;
+        self.backend.preflight(&c, &launch)?;
         let deadline = Instant::now() + Duration::from_secs(e.startup_timeout_secs);
         let mut start_confirmed = false;
         let result = (|| {

@@ -17,6 +17,12 @@ fn error(code: StatusCode, message: impl Into<String>) -> ApiError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    version: Option<String>,
+    model: Option<String>,
+}
 pub fn router(manager: Arc<Manager>) -> Router {
     Router::new()
         .route(
@@ -129,9 +135,36 @@ fn submit(
 async fn start(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
-    Json(_): Json<Empty>,
+    Json(input): Json<Start>,
 ) -> Result<impl IntoResponse, ApiError> {
-    submit(m, id, "start")
+    if id != m.config.environment.id {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            "unknown configured environment",
+        ));
+    }
+    let selection = match (input.version, input.model) {
+        (Some(version), Some(model)) => Some(crate::operations::Selection { version, model }),
+        (None, None) => None,
+        _ => {
+            return Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "version and model required together",
+            ));
+        }
+    };
+    m.submit_selection("start", selection)
+        .map(|op| (StatusCode::ACCEPTED, Json(op)))
+        .map_err(|e| {
+            error(
+                if e == "environment busy" {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                },
+                e,
+            )
+        })
 }
 async fn stop(
     State(m): State<Arc<Manager>>,

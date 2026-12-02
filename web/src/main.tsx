@@ -1,10 +1,13 @@
 import { render } from 'preact';
+import { SelectionControls } from './selection';
 import { useEffect, useState } from 'preact/hooks';
 import { request, actionPath, type Snapshot, type Operation } from './api';
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [version, setVersion] = useState('');
+  const [model, setModel] = useState('');
   const [operation, setOperation] = useState<Operation>();
   useEffect(() => {
     let alive = true;
@@ -22,20 +25,29 @@ function App() {
   async function act(action: 'start' | 'stop') {
     if (!snapshot) return;
     setPending(true); setError('');
-    try { setOperation(await request<Operation>(actionPath(snapshot.environment, action), true)); }
+    try { setOperation(await request<Operation>(actionPath(snapshot.environment, action), true, fetch,
+      action === 'start' ? { version: chosenVersion, model: chosenModel } : undefined)); }
     catch (e) { setError(`${String(e)}. Outcome may be unknown; refresh status, do not blindly retry.`); }
     finally { setPending(false); }
   }
+  const chosenVersion = version || snapshot?.version || '';
+  const chosenModel = model || snapshot?.models.find(m => m.path === snapshot.model)?.id || '';
+  const valid = snapshot?.versions.includes(chosenVersion) && snapshot.models.some(m => m.id === chosenModel);
+  const modelName = (id: string) => snapshot?.models.find(m => m.id === id)?.path ?? id;
   const busy = pending || snapshot?.busy || operation?.state === 'running';
   return <main>
-    <h1>localbyte</h1><p>One local configured model · trusted LAN only</p>
+    <h1>localbyte</h1><p>Local versions and models · trusted LAN only</p>
     {error && <p role="alert">{error}</p>}
     {!snapshot ? <p>Status unavailable / connecting…</p> : <section>
       <h2>{snapshot.node} / {snapshot.environment}</h2>
-      <dl><dt>Configured version</dt><dd>{snapshot.version}</dd><dt>Configured model</dt><dd>{snapshot.model}</dd>
+      <SelectionControls snapshot={snapshot} version={chosenVersion} model={chosenModel} busy={!!busy} onVersion={setVersion} onModel={setModel} />
+      {snapshot.inventory_error && <p role="alert">Inventory: {snapshot.inventory_error}</p>}
+      {snapshot.requested && <p>Requested: {snapshot.requested.version} / {modelName(snapshot.requested.model)}</p>}
+      <dl>
       <dt>Container</dt><dd>{snapshot.container}</dd><dt>Server</dt><dd>{snapshot.server}{snapshot.busy ? ' (busy)' : ''}</dd></dl>
-      {snapshot.server === 'ready' && <p>Active: {snapshot.runner?.launch?.version} / {snapshot.runner?.launch?.model}</p>}
-      <button disabled={busy || snapshot.server === 'ready' || snapshot.server === 'unhealthy'} onClick={() => void act('start')}>Start</button>
+      <p>Active: {snapshot.active ? `${snapshot.active.version} / ${modelName(snapshot.active.model)}` : 'none confirmed ready'}</p>
+      <button disabled={busy || !valid} onClick={() => void act('start')}>Start / switch</button>
+      <p>Switching interrupts active requests. Failure leaves the server stopped; no rollback.</p>
       <button disabled={busy} onClick={() => void act('stop')}>Stop server (keep container)</button>
       {operation && <p>Operation {operation.id}: {operation.action} — {operation.state}</p>}
       {(snapshot.error || operation?.error) && <p role="alert">{snapshot.error || operation?.error}</p>}

@@ -168,7 +168,8 @@ exec)
  [ "$1" = existing-id ]; shift
  case "$1" in
  test)
-  case "$2" in -S) [ -e socket ];; -e) [ -e installed ];; -x|-d|-r) exit 0;; *) exit 99;; esac;;
+  case "$2" in -S) [ -e socket ];; -e) [ -e installed ];; -x|-d|-r|-s) exit 0;; *) exit 99;; esac;;
+ readlink) printf '%s\n' "$3";;
  mkdir|chmod) exit 0;;
  id) printf '0\n';;
  stat) printf '700:0:directory\n';;

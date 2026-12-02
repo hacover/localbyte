@@ -1,4 +1,4 @@
-# Single-environment Slice 2 configuration. Restart the daemon after edits.
+# Single-environment Slice 3 configuration. Restart the daemon after edits.
 # Build a static runner first; the daemon validates ELF platform/static linkage.
 runner_binary = "/ws/localbyte/target/x86_64-unknown-linux-musl/release/localbyte-runner"
 
@@ -19,14 +19,17 @@ models_host_path = "/home/user/o/env/llama-cpp/models"
 models_container_path = "/workspace/models"
 model = "Spark-X2.6-4B-Q4_K_M.gguf"
 version = "installed"
+health_url = "http://127.0.0.1:8080/health"
+inference_port = 8080
+# Optional; default 300, range 1..3600. Stop: 0..30, default 15 seconds.
+startup_timeout_secs = 300
+stop_timeout_secs = 15
+
+[[environment.versions]]
+id = "installed"
 executable = "/workspace/llama.cpp/build/bin/llama-server"
 working_directory = "/workspace/llama.cpp/build/bin"
 # Complete per-version argv, excluding -m/--model. These are bounded acceptance
 # settings, not the existing wrapper's much larger 65536-token context.
 args = ["--host", "0.0.0.0", "--port", "8080", "--reasoning", "off", "--parallel", "1", "--ctx-size", "4096", "--n-gpu-layers", "999", "--flash-attn", "on"]
 env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64", PATH = "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
-health_url = "http://127.0.0.1:8080/health"
-inference_port = 8080
-# Optional; default 300, range 1..3600. Stop: 0..30, default 15 seconds.
-startup_timeout_secs = 300
-stop_timeout_secs = 15

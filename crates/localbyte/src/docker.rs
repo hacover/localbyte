@@ -16,7 +16,7 @@ pub trait Backend: Send + Sync {
     fn container(&self, start: bool) -> Result<Container, String>;
     fn connect(&self, c: &Container, install: bool) -> Result<(), String>;
     fn request(&self, c: &Container, command: Rpc) -> Result<Status, String>;
-    fn preflight(&self, c: &Container) -> Result<(), String>;
+    fn preflight(&self, c: &Container, launch: &localbyte_protocol::Launch) -> Result<(), String>;
     fn healthy(&self) -> bool;
 }
 #[derive(Clone, Debug)]
@@ -438,12 +438,27 @@ impl Backend for Docker {
             return r.status.ok_or("missing runner status".into());
         }
     }
-    fn preflight(&self, c: &Container) -> Result<(), String> {
+    fn preflight(&self, c: &Container, launch: &localbyte_protocol::Launch) -> Result<(), String> {
         let e = &self.config.environment;
-        e.model_paths()?; // Revalidate immediately before launch.
-        self.exec(c, &["test", "-x", &e.executable])?;
-        self.exec(c, &["test", "-d", &e.working_directory])?;
-        self.exec(c, &["test", "-r", &e.model_paths()?.1])?;
+        let expected = e.launch_selection(&launch.version, &launch.model)?;
+        self.exec(c, &["test", "-x", &expected.executable])?;
+        self.exec(c, &["test", "-d", &expected.cwd])?;
+        let model = crate::models::inventory(e)?
+            .into_iter()
+            .find(|m| m.id == launch.model)
+            .ok_or("model unavailable")?;
+        for file in model.files {
+            crate::models::checked_file(e, &file)?;
+            let path = Path::new(&e.models_container_path)
+                .join(file)
+                .to_string_lossy()
+                .into_owned();
+            self.exec(c, &["test", "-r", &path])?;
+            self.exec(c, &["test", "-s", &path])?;
+            if self.exec(c, &["readlink", "-f", &path])?.trim() != path {
+                return Err("container model symlink alias/escape".into());
+            }
+        }
         let ps = self.exec(c, &["ps", "-eo", "comm="])?;
         if ps.lines().any(|l| l.trim().starts_with("llama-server")) {
             return Err("unmanaged llama-server present; refusing launch".into());

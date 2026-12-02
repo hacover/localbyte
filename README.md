@@ -1,10 +1,11 @@
 # localbyte
 
 Linux workstation daemon with an embedded TypeScript/Preact UI and an
-in-container Rust supervisor. **Slice 2:** start one locally configured
-llama.cpp version/model, observe owned-process + HTTP readiness, and stop its
-server without stopping the container. Not the full multi-node application.
-See [roadmap](docs/03.roadmap.md) and [actual Slice 2 evidence](docs/05.slice2-validation.md).
+in-container Rust supervisor. **Slice 3:** select preinstalled llama.cpp versions
+and local GGUF models, start/switch with owned-process + HTTP readiness, and
+stop the server without stopping the container. Not the full multi-node application.
+See [roadmap](docs/03.roadmap.md), [Slice 2 evidence](docs/05.slice2-validation.md),
+and [Slice 3 validation/limits](docs/08.slice3-validation.md).
 
 ## Run the local model dashboard
 
@@ -12,7 +13,7 @@ Prerequisites: Rust for building, Docker access, Compose v2+ (plugin or
 `docker-compose`), NVIDIA `nvidia-smi`, an existing single-replica Compose
 container, and a preinstalled llama.cpp executable/model. The reviewed x86_64
 container requires a static musl runner, private writable/executable `/tmp`,
-`ps`, `test`, `stat`, `sha256sum`, and the same exec uid/filesystem on every call.
+`ps`, `test`, `readlink`, `stat`, `sha256sum`, and the same exec uid/filesystem on every call.
 Docker access is effectively privileged.
 
 ```sh
@@ -28,8 +29,18 @@ cp config.example.toml ~/.config/localbyte/config.toml
 # Open http://127.0.0.1:9140
 ```
 
-[Example configuration](config.example.toml) deliberately has just one environment,
-one version, and one relative GGUF file. Configuration is local-only, rejects
+[Example configuration](config.example.toml) has one environment, a default
+`version` ID and default relative `model` path, and named `[[environment.versions]]`
+entries. Each entry supplies its own executable, cwd, complete literal argv and
+environment; nothing is merged. Add only genuinely preinstalled versions.
+Models are recursively inventoried from the shared host directory (lowercase
+`.gguf`, nonempty regular files). Standard `name-00001-of-00002.gguf` groups
+appear once; incomplete/malformed/ambiguous groups are omitted.
+
+**Slice 2 migration:** move executable/working_directory/args/env from
+`[environment]` into a version entry with `id` matching `environment.version`.
+Keep health/timeouts under `[environment]`. Old flat launch keys are rejected;
+see the migrated example. No external Compose or launch-script change is needed. Configuration is local-only, rejects
 unknown keys, and requires restart after edits. Model traversal/symlink aliases
 are refused and the host model root must match the container bind mount.
 `startup_timeout_secs` defaults to 300 (1–3600); stop defaults to 15 (0–30).
@@ -69,13 +80,19 @@ Local API (one configured environment ID, no editable launch input):
 
 ```text
 GET  /api/v1/local/snapshot
-POST /api/v1/local/environments/{id}/start   body: {}
+POST /api/v1/local/environments/{id}/start   body: {"version":"configured-id","model":"inventory-id"}
 POST /api/v1/local/environments/{id}/stop    body: {}
 GET  /api/v1/local/operations/{id}
 ```
 
 Mutations return 202 + operation ID; overlapping operations return 409, unknown
-environments 404, invalid JSON fields 422. Supply `Content-Type: application/json`
+environments 404, invalid selections/JSON fields 422. Snapshot includes versions,
+model IDs/paths/shard lists, requested selection and confirmed-ready active
+selection. Model IDs are stable SHA-256 hashes of relative paths, not editable
+paths. `{}` remains supported for starting the configured defaults. Every Start,
+even the same selection, stops an existing owned server first, then starts the
+selected combination. Failure leaves it stopped (or unknown if cleanup is
+unconfirmed), never rolls back. Invalid IDs are rejected before disruption. Supply `Content-Type: application/json`
 and `X-Localbyte-Request: 1`. Browser Origin must exactly match `http://Host`;
 Host must appear in `node.allowed_hosts`. Bodies are limited to 1024 bytes;
 there is no permissive CORS. UI/status assets include CSP and no-store headers.
@@ -89,7 +106,7 @@ security/CORS settings, which localbyte does not change or proxy.
 
 The UI polls every two seconds and shows bounded diagnostics and operation
 errors. Last 64 operations are in-memory and IDs are daemon-lifetime only: no
-durable deduplication/replay, inventory/switching, project controls, discovery,
+durable deduplication/replay, project controls, discovery,
 peer routing, metrics, packaging, or desired-state reconciliation in this slice.
 Never blindly retry a mutation after a lost reply; reconcile via status.
 
