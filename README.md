@@ -1,18 +1,127 @@
-# localbyte — runner prototype
+# localbyte
 
-Linux-only Rust proof of concept for the in-container supervisor in
-[the design](docs/02.technical-design.md). **Not the workstation daemon or full
-localbyte application.** No UI, Compose changes, discovery, health checking,
-model loading, or GPU inference is implemented.
+Linux workstation daemon with an embedded TypeScript/Preact UI and an
+in-container Rust supervisor. **Slice 2:** start one locally configured
+llama.cpp version/model, observe owned-process + HTTP readiness, and stop its
+server without stopping the container. Not the full multi-node application.
+See [roadmap](docs/03.roadmap.md) and [actual Slice 2 evidence](docs/05.slice2-validation.md).
 
-## Build and verify
+## Run the local model dashboard
+
+Prerequisites: Rust for building, Docker access, Compose v2+ (plugin or
+`docker-compose`), NVIDIA `nvidia-smi`, an existing single-replica Compose
+container, and a preinstalled llama.cpp executable/model. The reviewed x86_64
+container requires a static musl runner, private writable/executable `/tmp`,
+`ps`, `test`, `stat`, `sha256sum`, and the same exec uid/filesystem on every call.
+Docker access is effectively privileged.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl -p localbyte-runner
+cargo build --locked --release -p localbyte
+# Review every path/project identity/argument before copying this example.
+mkdir -p ~/.config/localbyte
+cp config.example.toml ~/.config/localbyte/config.toml
+# Edit runner_binary if your checkout is not /ws/localbyte.
+./target/release/localbyte
+# Or: ./target/release/localbyte --config /absolute/config.toml
+# Open http://127.0.0.1:9140
+```
+
+[Example configuration](config.example.toml) deliberately has just one environment,
+one version, and one relative GGUF file. Configuration is local-only, rejects
+unknown keys, and requires restart after edits. Model traversal/symlink aliases
+are refused and the host model root must match the container bind mount.
+`startup_timeout_secs` defaults to 300 (1–3600); stop defaults to 15 (0–30).
+The daemon appends `--model` as two literal arguments; configured model flags
+are rejected. Arguments, environment and cwd are passed directly to the runner
+(no shell); the runner clears inherited environment. The daemon adds a reserved
+`LOCALBYTE_LAUNCH_ID` environment nonce to attribute uncertain start replies.
+
+Start verifies Compose project/service/file/directory labels and exactly one
+existing container, then starts that service if stopped using
+`up -d --no-recreate --no-build --no-deps`. Missing projects/containers are refused,
+not created. This conservative Slice 2 policy avoids duplicate projects and
+collateral dependency starts. Stop only sends a runner-owned process-group stop;
+it never calls Compose stop/down. Unmanaged llama processes, container port
+listeners, and **any host GPU compute process** block launch. Unavailable safety
+observations also block launch; no unmanaged processes are adopted or killed.
+
+Runner install is content-addressed under `/tmp/localbyte/`, using a stable
+`/tmp/localbyte/state` socket directory and the fixed singleton below. ELF
+architecture/static linkage and installed SHA-256 are checked. Restarting the
+daemon reconnects without starting/stopping workloads. Missing/unreachable
+runners report ownership unknown; Start may initialize an idle runner only if
+its singleton/uncertainty checks permit it. Never delete an uncertainty marker
+just to retry. With no helper, even an apparently idle container is conservatively
+shown as unknown until initialization. There is no automatic workload restoration.
+
+Readiness requires a matching live runner generation **and** HTTP 200 from
+`http://127.0.0.1:PORT/health`, followed by another liveness check. The published
+port must match configuration. Failure/timeout attempts owned cleanup and reports
+unconfirmed cleanup explicitly. Readiness deadlines exclude Compose/install
+preparation; bounded in-flight Docker/HTTP calls and cleanup can finish after
+the readiness budget. See the evidence document for bounds and limitations.
+
+## HTTP and LAN safety
+
+Local API (one configured environment ID, no editable launch input):
+
+```text
+GET  /api/v1/local/snapshot
+POST /api/v1/local/environments/{id}/start   body: {}
+POST /api/v1/local/environments/{id}/stop    body: {}
+GET  /api/v1/local/operations/{id}
+```
+
+Mutations return 202 + operation ID; overlapping operations return 409, unknown
+environments 404, invalid JSON fields 422. Supply `Content-Type: application/json`
+and `X-Localbyte-Request: 1`. Browser Origin must exactly match `http://Host`;
+Host must appear in `node.allowed_hosts`. Bodies are limited to 1024 bytes;
+there is no permissive CORS. UI/status assets include CSP and no-store headers.
+
+Default binding is loopback. For LAN use, explicitly configure the listening
+interface and every exact allowed hostname/IP authority including port, then
+restrict the host firewall. **No authentication or TLS:** these browser guards
+are not protection against a malicious LAN client. Do not expose this service
+to the internet. The existing llama inference endpoint has its own independent
+security/CORS settings, which localbyte does not change or proxy.
+
+The UI polls every two seconds and shows bounded diagnostics and operation
+errors. Last 64 operations are in-memory and IDs are daemon-lifetime only: no
+durable deduplication/replay, inventory/switching, project controls, discovery,
+peer routing, metrics, packaging, or desired-state reconciliation in this slice.
+Never blindly retry a mutation after a lost reply; reconcile via status.
+
+## Frontend development and verification
+
+```sh
+cd web
+npm ci
+npm run build       # TypeScript check + esbuild, embeds Preact in app.js
+npm test            # fake-fetch request/guard/no-retry tests
+cd ..
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --release -p localbyte
+```
+
+`web/dist/` is checked in deliberately. Cargo embeds its three files with
+`include_str!`, with no build-time or runtime Node dependency. Rebuild the web
+assets after changing TypeScript/CSS/HTML and before building Rust. See
+[validation](docs/05.slice2-validation.md) for a clean build with Node absent from
+PATH and browser/real-model acceptance. No GPU/Docker access is used by workspace
+unit/integration tests; the original runner tests use owned fake child processes.
+
+## Standalone runner build and verification
 
 ```sh
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 rustup target add x86_64-unknown-linux-musl
-cargo build --locked --release --target x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl -p localbyte-runner
 # Harmless tests inside an EXISTING running x86_64 Linux container:
 scripts/test-container.sh llama-cont-spark-env
 ```
@@ -85,7 +194,7 @@ explicitly launches `/bin/sh` as a fake workload; the runner never inserts it.
 Responses contain `protocol`, `ok`, `error`, and optional `status`. Status includes
 `state` (`stopped`, `running`, `stopping`, `error`), generation, owned pid, launch
 metadata, exit code/signal, error, escalation flag, and diagnostics. **Running is
-not ready.** A future host daemon must check llama.cpp's health endpoint and own
+not ready.** The host daemon checks llama.cpp's health endpoint and owns
 the startup deadline. Protocol mismatches are rejected without mutation. Client
 exit codes: 0 success, 2 structured rejection, 1 transport/usage error.
 
@@ -158,4 +267,5 @@ an uncertain outcome, query status instead of blindly resending start.
   `pkill`. A marker cleanup error similarly blocks starts until repaired.
 - Architecture deployment beyond tested x86_64, read-only/noexec containers,
   daemon crash durability against power loss, operation UUIDs, packaging and
-  privilege hardening remain future work. No frontend or host daemon is implied.
+  privilege hardening remain future work for the standalone runner; see the
+  daemon sections above for implemented Slice 2 orchestration.

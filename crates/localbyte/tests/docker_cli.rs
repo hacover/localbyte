@@ -1,0 +1,274 @@
+//! Real HTTP daemon against isolated fake Docker/Compose/NVIDIA executables.
+//! No real Docker or GPU command is reachable through this fixture's PATH.
+use localbyte::config::Config;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[test]
+fn daemon_with_fake_cli_starts_existing_service_installs_reconnects_and_stops_only_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("model.gguf"), b"fake").unwrap();
+    std::fs::write(root.join("compose.yml"), b"services: {}").unwrap();
+    // Minimal static ELF header; never executed, only inspected by the real adapter.
+    let mut elf = vec![0; 128];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    std::fs::write(root.join("runner"), &elf).unwrap();
+    let hash = format!("{:x}", Sha256::digest(&elf));
+    let health_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_port = health_listener.local_addr().unwrap().port();
+    health_listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let health = thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = health_listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut b = [0; 4096];
+                let _ = stream.read(&mut b);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listen.local_addr().unwrap();
+    drop(listen);
+    let mut config: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+    config.node.listen = address;
+    config.node.allowed_hosts = vec![address.to_string()];
+    config.environment.compose_file = root.join("compose.yml").to_str().unwrap().into();
+    config.environment.models_host_path = root.to_str().unwrap().into();
+    config.environment.model = "model.gguf".into();
+    config.environment.health_url = format!("http://127.0.0.1:{health_port}/health");
+    config.environment.inference_port = health_port;
+    config.runner_binary = root.join("runner").to_str().unwrap().into();
+    // Config types are deserialize-only; rewrite the example's known fixture fields.
+    let text = include_str!("../../../config.example.toml")
+        .replace("127.0.0.1:9140", &address.to_string())
+        .replace("\"localhost:9140\"", &format!("\"{address}\""))
+        .replace(
+            "/ws/localbyte/target/x86_64-unknown-linux-musl/release/localbyte-runner",
+            &config.runner_binary,
+        )
+        .replace(
+            "/home/user/o/env/llama-cpp/docker-compose.yml",
+            &config.environment.compose_file,
+        )
+        .replace(
+            "/home/user/o/env/llama-cpp/models",
+            &config.environment.models_host_path,
+        )
+        .replace("Spark-X2.6-4B-Q4_K_M.gguf", "model.gguf")
+        .replace(
+            "http://127.0.0.1:8080/health",
+            &config.environment.health_url,
+        )
+        .replace(
+            "inference_port = 8080",
+            &format!("inference_port = {health_port}"),
+        );
+    std::fs::write(root.join("config.toml"), text).unwrap();
+    config.validate().unwrap();
+    std::fs::write(
+        root.join("idle-response"),
+        serde_json::to_string(&localbyte_protocol::Response {
+            protocol: 1,
+            ok: true,
+            error: None,
+            status: Some(localbyte_protocol::Status::default()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let launch = config.environment.launch().unwrap();
+    for (state, pid) in [("stopped", None), ("running", Some(77))] {
+        let status = localbyte_protocol::Status {
+            state: state.into(),
+            pid,
+            generation: 1,
+            launch: Some(launch.clone()),
+            ..Default::default()
+        };
+        let response = localbyte_protocol::Response {
+            protocol: 1,
+            ok: true,
+            error: None,
+            status: Some(status),
+        };
+        std::fs::write(
+            root.join(format!("{state}-response")),
+            serde_json::to_string(&response).unwrap(),
+        )
+        .unwrap();
+    }
+    for running in [false, true] {
+        let inspect = serde_json::json!([{
+            "Id":"existing-id", "Image":"existing-image", "State":{"Running":running,"Paused":false,"Restarting":false},
+            "Config":{"Labels":{
+                "com.docker.compose.project":"llama-cpp", "com.docker.compose.service":"llama-svc-spark-env",
+                "com.docker.compose.project.config_files":root.join("compose.yml"), "com.docker.compose.project.working_dir":root
+            }},
+            "HostConfig":{"NetworkMode":"private", "PidMode":"", "PortBindings":{format!("{health_port}/tcp"):[{"HostIp":"", "HostPort":health_port.to_string()}]}},
+            "Mounts":[{"Source":root,"Destination":"/workspace/models"}]
+        }]);
+        std::fs::write(
+            root.join(if running {
+                "running-inspect"
+            } else {
+                "stopped-inspect"
+            }),
+            inspect.to_string(),
+        )
+        .unwrap();
+    }
+    let script = format!(
+        r##"#!/bin/sh
+set -eu
+cd '{}'
+printf '%s\n' "$*" >> calls
+case "$1" in
+ps) printf 'existing-id\n';;
+inspect) if [ -e container-running ]; then /bin/cat running-inspect; else /bin/cat stopped-inspect; fi;;
+image) printf 'amd64\n';;
+compose)
+ shift
+ if [ "$1" = version ]; then printf '5.3.1\n'; else : > container-running; fi;;
+cp) : > installed;;
+exec)
+ shift
+ mode=''
+ if [ "$1" = -i ] || [ "$1" = -d ]; then mode="$1"; shift; fi
+ [ "$1" = existing-id ]; shift
+ case "$1" in
+ test)
+  case "$2" in -S) [ -e socket ];; -e) [ -e installed ];; -x|-d|-r) exit 0;; *) exit 99;; esac;;
+ mkdir|chmod) exit 0;;
+ id) printf '0\n';;
+ stat) printf '700:0:directory\n';;
+ sha256sum) printf '{}  helper\n';;
+ ps) printf 'bash\n';;
+ cat) printf 'header\n';;
+ /tmp/localbyte/runner-*)
+  if [ "$mode" = -d ]; then : > socket; exit 0; fi
+  read -r request
+  case "$request" in
+   *'"op":"start"'*) : > child-running; : > ever-started; /bin/cat running-response;;
+   *'"op":"stop"'*) /bin/rm -f child-running; /bin/cat stopped-response;;
+   *'"op":"status"'*) if [ -e child-running ]; then /bin/cat running-response; elif [ -e ever-started ]; then /bin/cat stopped-response; else /bin/cat idle-response; fi;;
+   *) exit 98;;
+  esac;;
+ *) printf 'unexpected exec: %s\n' "$*" >&2; exit 97;;
+ esac;;
+*) exit 96;;
+esac
+"##,
+        root.display(),
+        hash
+    );
+    std::fs::write(root.join("docker"), script).unwrap();
+    std::fs::write(root.join("nvidia-smi"), "#!/bin/sh\nexit 0\n").unwrap();
+    for name in ["docker", "nvidia-smi"] {
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let child = Command::new(env!("CARGO_BIN_EXE_localbyte"))
+        .args(["--config", root.join("config.toml").to_str().unwrap()])
+        .env("PATH", root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let daemon = ChildGuard(child);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let base = format!("http://{address}/api/v1/local");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.get(format!("{base}/snapshot")).send().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    for action in ["start", "stop"] {
+        let response = client
+            .post(format!("{base}/environments/llama-main/{action}"))
+            .header("X-Localbyte-Request", "1")
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 202);
+        let operation: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        let id = operation["id"].as_str().unwrap();
+        loop {
+            let response = client
+                .get(format!("{base}/operations/{id}"))
+                .send()
+                .unwrap();
+            let op: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            if op["state"] != "running" {
+                assert_eq!(op["state"], "succeeded", "{op}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(root.join("container-running").exists());
+    assert!(!root.join("child-running").exists());
+    let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+    assert!(calls.contains("up -d --no-recreate --no-build --no-deps llama-svc-spark-env"));
+    assert_eq!(calls.lines().filter(|l| l.starts_with("cp ")).count(), 1);
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("exec -d existing-id /tmp/localbyte/runner-"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("compose ") && l.contains("up -d"))
+            .count(),
+        1
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("stop ") || l.contains(" down") || l.contains(" restart"))
+    );
+    drop(daemon);
+    stop.store(true, Ordering::SeqCst);
+    health.join().unwrap();
+}

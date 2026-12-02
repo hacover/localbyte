@@ -1,0 +1,331 @@
+use crate::{
+    config::Config,
+    docker::{Backend, Container},
+};
+use localbyte_protocol::{Command, Status};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Operation {
+    pub id: String,
+    pub action: String,
+    pub state: String,
+    pub error: Option<String>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub node: String,
+    pub environment: String,
+    pub version: String,
+    pub model: String,
+    pub container: String,
+    pub server: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub runner: Option<Status>,
+    pub operation: Option<Operation>,
+}
+pub struct Manager {
+    pub config: Config,
+    backend: Arc<dyn Backend>,
+    busy: AtomicBool,
+    next_id: AtomicU64,
+    snapshot: Mutex<Snapshot>,
+    operations: Mutex<VecDeque<Operation>>,
+}
+struct Gate(Arc<Manager>);
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+impl Manager {
+    pub fn new(config: Config, backend: Arc<dyn Backend>) -> Arc<Self> {
+        let e = &config.environment;
+        let snapshot = Snapshot {
+            node: config.node.name.clone(),
+            environment: e.id.clone(),
+            version: e.version.clone(),
+            model: e.model.clone(),
+            container: "unknown".into(),
+            server: "unknown".into(),
+            busy: false,
+            error: None,
+            runner: None,
+            operation: None,
+        };
+        Arc::new(Self {
+            config,
+            backend,
+            busy: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            snapshot: Mutex::new(snapshot),
+            operations: Mutex::new(VecDeque::new()),
+        })
+    }
+    fn acquire(self: &Arc<Self>) -> Result<Gate, String> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "environment busy".to_owned())?;
+        Ok(Gate(self.clone()))
+    }
+    pub fn submit(self: &Arc<Self>, action: &str) -> Result<Operation, String> {
+        let gate = self.acquire()?;
+        let op = Operation {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
+            action: action.into(),
+            state: "running".into(),
+            error: None,
+        };
+        {
+            let mut records = self.operations.lock().unwrap();
+            if records.len() == 64 {
+                records.pop_front();
+            }
+            records.push_back(op.clone());
+        }
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            s.server = if action == "start" {
+                "starting"
+            } else {
+                "stopping"
+            }
+            .into();
+            s.error = None;
+            s.operation = Some(op.clone());
+        }
+        let manager = self.clone();
+        let id = op.id.clone();
+        let start = action == "start";
+        thread::spawn(move || {
+            let result = if start {
+                manager.start()
+            } else {
+                manager.stop()
+            };
+            let mut records = manager.operations.lock().unwrap();
+            let record = records.iter_mut().find(|r| r.id == id).unwrap();
+            record.state = if result.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            }
+            .into();
+            record.error = result.err();
+            let mut s = manager.snapshot.lock().unwrap();
+            s.operation = Some(record.clone());
+            if let Some(error) = &record.error {
+                s.error = Some(error.clone());
+            }
+            drop(s);
+            drop(gate);
+            drop(records);
+        });
+        Ok(op)
+    }
+    pub fn operation(&self, id: &str) -> Option<Operation> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.id == id)
+            .cloned()
+    }
+    pub fn snapshot(self: &Arc<Self>) -> Snapshot {
+        if let Ok(_gate) = self.acquire()
+            && let Err(error) = self.observe()
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            s.server = "unknown".into();
+            s.error = Some(error);
+            s.runner = None;
+        }
+        let mut s = self.snapshot.lock().unwrap().clone();
+        s.busy = self.busy.load(Ordering::Acquire);
+        s
+    }
+    fn record(&self, container: &str, server: &str, runner: Option<Status>) {
+        let mut s = self.snapshot.lock().unwrap();
+        s.container = container.into();
+        s.server = server.into();
+        s.runner = runner;
+        s.error = None;
+    }
+    fn observed_ready(&self, c: &Container, s: &Status) -> Result<bool, String> {
+        if s.state != "running" || s.pid.is_none() {
+            return Ok(false);
+        }
+        let expected = self.config.environment.launch()?;
+        if s.launch.as_ref().is_none_or(|l| {
+            let mut actual = l.clone();
+            actual.env.remove(crate::config::LAUNCH_ID);
+            serde_json::to_value(actual).ok() != serde_json::to_value(&expected).ok()
+        }) {
+            return Ok(false);
+        }
+        if !self.backend.healthy() {
+            return Ok(false);
+        }
+        // A successful HTTP response alone is insufficient; confirm the same owned generation is still live.
+        let after = self.backend.request(c, Command::Status)?;
+        Ok(after.state == "running" && after.pid == s.pid && after.generation == s.generation)
+    }
+    fn observe(&self) -> Result<(), String> {
+        let c = self
+            .backend
+            .container(false)
+            .inspect_err(|_| self.record("unknown", "unknown", None))?;
+        if !c.running {
+            self.record("stopped", "stopped", None);
+            return Ok(());
+        }
+        self.record("running", "unknown", None);
+        self.backend.connect(&c, false)?;
+        let status = self.backend.request(&c, Command::Status)?;
+        let server = if self.observed_ready(&c, &status)? {
+            "ready"
+        } else if status.state == "running" {
+            "unhealthy"
+        } else {
+            &status.state
+        };
+        self.record("running", server, Some(status.clone()));
+        Ok(())
+    }
+    fn start(&self) -> Result<(), String> {
+        let result = self.start_inner();
+        if result.is_err() {
+            // Re-observe rather than claiming failure implies stopped. A transport/cleanup failure stays unknown.
+            if self.observe().is_err() {
+                self.record("unknown", "unknown", None);
+            }
+        }
+        result
+    }
+    fn start_inner(&self) -> Result<(), String> {
+        let e = &self.config.environment;
+        let mut launch = e.launch()?;
+        // Attribute an uncertain start reply to this attempt, not merely the same model/version.
+        let mut nonce = [0u8; 16];
+        std::io::Read::read_exact(
+            &mut std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?,
+            &mut nonce,
+        )
+        .map_err(|e| e.to_string())?;
+        launch.env.insert(
+            crate::config::LAUNCH_ID.into(),
+            nonce.iter().map(|b| format!("{b:02x}")).collect(),
+        );
+        let c = self.backend.container(true)?;
+        self.record("running", "starting", None);
+        self.backend.connect(&c, true)?;
+        let before = self.backend.request(&c, Command::Status)?;
+        if before.pid.is_some() || !matches!(before.state.as_str(), "stopped" | "error") {
+            return Err(
+                "runner already has a workload or unresolved ownership; stop explicitly first"
+                    .into(),
+            );
+        }
+        self.backend.preflight(&c)?;
+        let deadline = Instant::now() + Duration::from_secs(e.startup_timeout_secs);
+        let mut start_confirmed = false;
+        let result = (|| {
+            let started = self.backend.request(
+                &c,
+                Command::Start {
+                    launch: launch.clone(),
+                },
+            )?;
+            start_confirmed = true;
+            if started.generation != before.generation + 1 {
+                return Err("unexpected runner generation".into());
+            }
+            loop {
+                let status = self.backend.request(&c, Command::Status)?;
+                if status.generation != started.generation {
+                    return Err("runner generation changed during startup".into());
+                }
+                if status.state != "running" || status.pid.is_none() {
+                    return Err(format!(
+                        "child exited before readiness: {:?}; {}",
+                        status.error, status.diagnostics
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err("startup timed out".into());
+                }
+                if self.observed_ready(&c, &status)? && Instant::now() < deadline {
+                    self.record("running", "ready", Some(status));
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        })();
+        if let Err(error) = result {
+            if !start_confirmed && error.starts_with("runner rejected:") {
+                return Err(error);
+            }
+            // A mutation with an uncertain reply is never replayed. Only stop a generation attributable to this attempt.
+            let cleanup = (|| {
+                let status = self.backend.request(&c, Command::Status)?;
+                if status.pid.is_none() && status.state == "stopped" {
+                    return Ok(());
+                }
+                if status.generation != before.generation + 1
+                    || status.launch.as_ref().is_none_or(|l| {
+                        serde_json::to_value(l).ok() != serde_json::to_value(&launch).ok()
+                    })
+                {
+                    return Err("ownership/generation cannot be attributed to this start".into());
+                }
+                self.stop_confirmed(&c)
+            })();
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => {
+                    self.record("running", "unknown", None);
+                    Err(format!("{error}; cleanup unconfirmed: {cleanup}"))
+                }
+            };
+        }
+        Ok(())
+    }
+    fn stop_confirmed(&self, c: &Container) -> Result<(), String> {
+        let status = self.backend.request(
+            c,
+            Command::Stop {
+                timeout_ms: self.config.environment.stop_timeout_secs * 1000,
+            },
+        )?;
+        if status.pid.is_some() || status.state != "stopped" {
+            return Err("runner did not confirm stopped".into());
+        }
+        self.record("running", "stopped", Some(status));
+        Ok(())
+    }
+    fn stop(&self) -> Result<(), String> {
+        let result = (|| {
+            let c = self.backend.container(false)?;
+            if !c.running {
+                self.record("stopped", "stopped", None);
+                return Ok(());
+            }
+            self.backend.connect(&c, false)?;
+            self.stop_confirmed(&c)
+        })();
+        if result.is_err() {
+            self.record("unknown", "unknown", None);
+        }
+        result
+    }
+}
