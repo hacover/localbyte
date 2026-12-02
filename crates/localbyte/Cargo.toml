@@ -8,11 +8,15 @@ license.workspace = true
 localbyte-protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
+libc.workspace = true
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
 toml = "0.8"
 sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+mdns-sd = "=0.22.1"
 
 [dev-dependencies]
 tempfile = "3"

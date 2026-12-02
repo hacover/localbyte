@@ -9,6 +9,9 @@ listen = "127.0.0.1:9140"
 # To serve the LAN, change listen and add each exact browser authority here.
 # No wildcard hosts. No authentication/TLS: restrict access using a firewall.
 allowed_hosts = ["127.0.0.1:9140", "localhost:9140"]
+# Optional Slice 5 settings:
+# discovery_interfaces = ["wlp3s0"]   # opt-in LAN interfaces for mDNS (never Docker/VPN/lo)
+# state_dir = "/home/user/.local/state/localbyte"
 
 [[projects]]
 id = "llama"

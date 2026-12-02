@@ -21,6 +21,10 @@ pub struct Node {
     pub listen: SocketAddr,
     /// Exact authorities (including port), not wildcard DNS names.
     pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub discovery_interfaces: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +100,35 @@ impl Config {
             })
         {
             return Err("allowed_hosts must contain exact HTTP authorities".into());
+        }
+        if let Some(state_dir) = &self.node.state_dir
+            && !absolute(state_dir)
+        {
+            return Err("node.state_dir must be an absolute normalized path".into());
+        }
+        let mut seen_ifaces = std::collections::BTreeSet::new();
+        for iface in &self.node.discovery_interfaces {
+            let valid_chars = !iface.is_empty()
+                && iface.len() <= 15
+                && iface
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            let forbidden = iface == "lo"
+                || [
+                    "docker",
+                    "br-",
+                    "veth",
+                    "tailscale",
+                    "wg",
+                    "tun",
+                    "tap",
+                    "utun",
+                ]
+                .iter()
+                .any(|prefix| iface.starts_with(prefix));
+            if !valid_chars || forbidden || !seen_ifaces.insert(iface) {
+                return Err(format!("invalid or forbidden discovery interface: {iface}"));
+            }
         }
         for id in [&e.id, &e.project_name, &e.service, &e.version] {
             if !identifier(id) {

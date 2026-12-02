@@ -1,11 +1,16 @@
 # localbyte
 
 Linux workstation daemon with an embedded TypeScript/Preact UI and an
-in-container Rust supervisor. **Slice 4:** manage multiple configured Compose
-projects/environments, start/stop containers separately from inference, and select
-preinstalled llama.cpp versions and local GGUF models. Not the full multi-node application.
-See [roadmap](docs/03.roadmap.md), [Slice 2 evidence](docs/05.slice2-validation.md),
-[Slice 3 limits](docs/08.slice3-validation.md), and [Slice 4 validation](docs/09.slice4-validation.md).
+in-container Rust supervisor. **Slice 5:** discover peers on the same subnet
+via opt-in mDNS, aggregate local and peer snapshots over SSE, deduplicate
+commands with durable operation records, route commands one hop to owning
+nodes, and manage multiple configured Compose projects/environments,
+versions, and local GGUF models. Host metrics and systemd packaging remain
+later slices. See [roadmap](docs/03.roadmap.md),
+[Slice 2 evidence](docs/05.slice2-validation.md),
+[Slice 3 limits](docs/08.slice3-validation.md),
+[Slice 4 validation](docs/09.slice4-validation.md), and
+[Slice 5 validation](docs/10.slice5-validation.md).
 
 ## Run the local model dashboard
 
@@ -53,7 +58,18 @@ settings stay put. Do not mix the two schemas. The example uses the new schema.
 **Slice 2 migration:** flat executable/working_directory/args/env must first move
 into a named version entry; old flat launch keys remain rejected.
 No external Compose or launch-script change is needed. Configuration is local-only, rejects
-unknown keys, and requires restart after edits. Model traversal/symlink aliases
+unknown keys, and requires restart after edits. Optional `[node]` fields:
+`discovery_interfaces` lists opt-in LAN interfaces for same-subnet mDNS
+discovery (never `lo`, `docker*`, `br-*`, `veth*`, `tailscale*`, `wg*`, `tun*`,
+`tap*`, or `utun*`; empty disables mDNS), and `state_dir` overrides the durable
+state directory (absolute normalized path; defaults to
+`$XDG_STATE_HOME/localbyte` or `$HOME/.local/state/localbyte`). The state
+directory (`0700`, files `0600`, symlinks refused) holds an exclusive
+nonblocking `flock` in `daemon.lock`, persistent node UUID in `node-id`,
+per-operation records in `operations/<UUID>.json` (up to 64 retained terminal
+operations), and `tombstones.json` (up to 4096 deduplication tombstones); on
+restart, `accepted`/`running` records become `unknown` without replay, and
+corrupt state files fail closed. Model traversal/symlink aliases
 are refused and the host model root must match the container bind mount.
 `startup_timeout_secs` defaults to 300 (1–3600); stop defaults to 15 (0–30).
 The daemon appends `--model` as two literal arguments; configured model flags
@@ -109,28 +125,59 @@ the readiness budget. See the evidence document for bounds and limitations.
 
 ## HTTP and LAN safety
 
-Local API (configured IDs only, no editable launch input):
+Local and multi-node API (configured IDs only, no editable launch input):
 
 ```text
 GET  /api/v1/local/snapshot
-POST /api/v1/local/environments/{id}/start   body: {"version":"configured-id","model":"inventory-id"}
-POST /api/v1/local/environments/{id}/stop    body: {}
-POST /api/v1/local/projects/{id}/start       body: {}
-POST /api/v1/local/projects/{id}/stop        body: {}
-POST /api/v1/local/projects/{id}/services/{service}/start  body: {}
-POST /api/v1/local/projects/{id}/services/{service}/stop   body: {}
+POST /api/v1/local/environments/{id}/start                  body: {"version":"configured-id","model":"inventory-id","request_id":"uuid"}
+POST /api/v1/local/environments/{id}/stop                   body: {"request_id":"uuid"}
+POST /api/v1/local/projects/{id}/{start|stop}               body: {"request_id":"uuid"}
+POST /api/v1/local/projects/{id}/services/{service}/{start|stop}  body: {"request_id":"uuid"}
 GET  /api/v1/local/operations/{id}
+GET  /api/v1/local/requests/{request_id}
+
+GET  /api/v1/nodes
+GET  /api/v1/nodes/{node}/snapshot
+POST /api/v1/nodes/{node}/environments/{id}/start           body: {"version":"configured-id","model":"inventory-id","request_id":"uuid"}
+POST /api/v1/nodes/{node}/environments/{id}/stop            body: {"request_id":"uuid"}
+POST /api/v1/nodes/{node}/projects/{id}/{start|stop}        body: {"request_id":"uuid"}
+POST /api/v1/nodes/{node}/projects/{id}/services/{service}/{start|stop}  body: {"request_id":"uuid"}
+GET  /api/v1/nodes/{node}/operations/{id}
+GET  /api/v1/nodes/{node}/requests/{request_id}
+GET  /api/v1/events                                         SSE stream
 ```
 
-Mutations return 202 + operation ID; overlapping operations return 409, unknown
-environments/projects/services 404, invalid selections/JSON fields 422.
+POST mutation bodies accept an optional RFC 4122 UUID `request_id` (generated
+by the UI for every submission); omitted `request_id` values are assigned a
+fresh UUID by the owning daemon. `request_id` is deduplicated against a
+canonical SHA-256 fingerprint of `{target, action, selection}` across active
+operations and tombstones: repeating the same `request_id` with an identical
+payload returns `202` with the existing operation record without re-executing,
+while reusing a `request_id` with a different payload returns `409`
+(`request_conflict`). Unresolved (`accepted`/`running`/`unknown`) records are
+never evicted by completed operations (capped at 256 unresolved records and
+4096 tombstones, returning `503` `storage_unavailable` if exhausted). Look up an
+accepted or uncertain request via `/api/v1/local/requests/{request_id}` or
+`/api/v1/nodes/{node}/requests/{request_id}` rather than re-sending mutations.
+
+Status and error codes: `202` accepted mutation (with UUID operation ID),
+`403` (`forbidden`) failed Host/Origin/JSON/header check, `404` (`not_found`)
+unknown peer/environment/project/service/operation/request, `409`
+(`environment_busy`, `request_conflict`, or `identity_conflict` for duplicate
+`node_id`), `422` (`invalid_selection`) invalid selection/UUID/path segment or
+unknown JSON field, `503` (`peer_offline`, `storage_unavailable`, or
+`sse_limit_reached`), `504` (`peer_timeout_uncertain`) single-attempt one-hop
+forwarding timeout/transport failure (uncertain outcome; never retried or queued),
+and `502` (`invalid_peer_response`) oversized/malformed peer reply.
+
 All operations within one project conservatively conflict, including sibling
 environments/services; unrelated projects can progress concurrently. Acquisition
 is project-first then environment-ID order, nonwaiting, with no command queue.
-Snapshot has `projects` and `environments` arrays with explicit project/service
-identity and independent container/server state. Original top-level environment
-fields remain as a compatibility view of the first environment in ID order;
-new clients must use the arrays. Operation IDs are opaque and now target-qualified.
+Snapshot includes `api_version`, `node_id`, `boot_id`, `revision`,
+`observed_at`, `projects` and `environments` arrays with explicit
+project/service identity and independent container/server state. Original
+top-level environment fields remain as a compatibility view of the first
+environment in ID order; new clients must use the arrays.
 Snapshot includes versions,
 model IDs/paths/shard lists, requested selection and confirmed-ready active
 selection. Model IDs are stable SHA-256 hashes of relative paths, not editable
@@ -139,22 +186,31 @@ even the same selection, stops an existing owned server first, then starts the
 selected combination. Failure leaves it stopped (or unknown if cleanup is
 unconfirmed), never rolls back. Invalid IDs are rejected before disruption. Supply `Content-Type: application/json`
 and `X-Localbyte-Request: 1`. Browser Origin must exactly match `http://Host`;
-Host must appear in `node.allowed_hosts`. Bodies are limited to 1024 bytes;
+Host must appear in `node.allowed_hosts` or match a non-loopback IPv4
+authority derived from `node.discovery_interfaces` when `node.listen` uses an
+unspecified IP (or that IPv4). Bodies are limited to 1024 bytes;
 there is no permissive CORS. UI/status assets include CSP and no-store headers.
 
 Default binding is loopback. For LAN use, explicitly configure the listening
-interface and every exact allowed hostname/IP authority including port, then
-restrict the host firewall. **No authentication or TLS:** these browser guards
-are not protection against a malicious LAN client. Do not expose this service
-to the internet. The existing llama inference endpoint has its own independent
+interface and allowed host authorities (or `discovery_interfaces` for IPv4 LAN
+interfaces), then restrict the host firewall. **No authentication or TLS:**
+these browser guards are not protection against a malicious LAN client. Do not
+expose this service to the internet. Discovery (`_localbyte._tcp.local.` via
+mDNS) and peer health probing (`GET /api/v1/local/snapshot` every 3 seconds)
+are limited to IPv4 addresses on opted-in same-subnet interfaces; cross-subnet
+and VPN discovery are out of scope. Peers are marked `offline` (with cached
+snapshots labeled `stale`) after 3 consecutive failed probes and are never
+queued commands. The existing llama inference endpoint has its own independent
 security/CORS settings, which localbyte does not change or proxy.
 
-The UI polls every two seconds and shows bounded diagnostics and operation
-errors. Operation histories are bounded in-memory and IDs are daemon-lifetime only: no
-durable deduplication/replay, discovery, peer routing, metrics, packaging, or
-desired-state reconciliation in this slice. Environment records are bounded to 64
-per environment; project/service records share a separate 64-entry history.
-Never blindly retry a mutation after a lost reply; reconcile via status.
+`GET /api/v1/events` streams SSE invalidations (`snapshot_changed`,
+`operation_changed`, `peer_changed`, `resync_required`) with a 32-subscriber
+limit, 64-event buffer, and 15-second keep-alive. The UI subscribes first,
+resyncs `/api/v1/nodes` and `/api/v1/nodes/{node}/snapshot` on events or
+reconnect, falls back to 10-second polling only while SSE is disconnected,
+offers manual `Check outcome` reconciliation via `/requests/{request_id}` on
+uncertain errors, and never retries mutations. Host metrics and systemd
+packaging remain later slices.
 
 ## Frontend development and verification
 

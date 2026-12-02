@@ -2,7 +2,9 @@
 use crate::{
     config::{Config, Environment, Node},
     docker::Backend,
-    operations::{Manager, Operation, Selection, Snapshot},
+    events::EventBus,
+    operations::{Manager, Operation, Selection, Snapshot, SubmitError},
+    state::{self, DedupOutcome, DurableOperation, StateStore},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +16,7 @@ use std::{
     },
     thread,
 };
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +141,7 @@ impl Drop for ProjectGuard {
         self.0.0.store(false, Ordering::Release);
     }
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProjectSnapshot {
     #[serde(flatten)]
     pub project: Project,
@@ -146,8 +149,18 @@ pub struct ProjectSnapshot {
     pub busy: bool,
     pub operation: Option<Operation>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LocalSnapshot {
+    #[serde(default)]
+    pub api_version: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub observed_at: u64,
     // Retain the original single-environment fields for existing clients.
     #[serde(flatten)]
     pub first: Snapshot,
@@ -158,11 +171,32 @@ pub struct Fleet {
     pub node: Node,
     pub environments: BTreeMap<String, Arc<Manager>>,
     projects: BTreeMap<String, (Project, Arc<ProjectGate>)>,
+    store: Option<Arc<StateStore>>,
+    events: Arc<EventBus>,
+    ephemeral_node_id: String,
+    admission: Mutex<()>,
     operations: Mutex<VecDeque<Operation>>,
     next_id: AtomicU64,
 }
 impl Fleet {
     pub fn new(w: Workstation, backends: Vec<Arc<dyn Backend>>) -> Result<Arc<Self>, String> {
+        let events = EventBus::new(Uuid::new_v4().to_string());
+        Self::build(w, backends, None, events)
+    }
+    pub fn with_state(
+        w: Workstation,
+        backends: Vec<Arc<dyn Backend>>,
+        store: Arc<StateStore>,
+        events: Arc<EventBus>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(w, backends, Some(store), events)
+    }
+    fn build(
+        w: Workstation,
+        backends: Vec<Arc<dyn Backend>>,
+        store: Option<Arc<StateStore>>,
+        events: Arc<EventBus>,
+    ) -> Result<Arc<Self>, String> {
         let configs = w.configs()?;
         if backends.len() != configs.len() {
             return Err("backend count mismatch".into());
@@ -177,13 +211,20 @@ impl Fleet {
             .zip(backends)
             .map(|(c, b)| {
                 let gate = projects[&c.environment.project].1.clone();
-                (c.environment.id.clone(), Manager::with_project(c, b, gate))
+                (
+                    c.environment.id.clone(),
+                    Manager::with_state(c, b, gate, store.clone(), Some(events.clone())),
+                )
             })
             .collect();
         Ok(Arc::new(Self {
             node: w.node,
             environments,
             projects,
+            store,
+            events,
+            ephemeral_node_id: Uuid::new_v4().to_string(),
+            admission: Mutex::new(()),
             operations: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
         }))
@@ -203,9 +244,22 @@ impl Fleet {
             node: m.config.node.clone(),
             projects: BTreeMap::from([(project.id.clone(), (project, m.project_gate.clone()))]),
             environments: BTreeMap::from([(e.id.clone(), m)]),
+            store: None,
+            events: EventBus::new(Uuid::new_v4().to_string()),
+            ephemeral_node_id: Uuid::new_v4().to_string(),
+            admission: Mutex::new(()),
             operations: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
         })
+    }
+    pub fn node_id(&self) -> &str {
+        self.store
+            .as_ref()
+            .map(|s| s.node_id())
+            .unwrap_or(&self.ephemeral_node_id)
+    }
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
     }
     pub fn snapshot(&self) -> LocalSnapshot {
         let environments: Vec<_> = self.environments.values().map(|m| m.snapshot()).collect();
@@ -225,10 +279,20 @@ impl Fleet {
                     .iter()
                     .rev()
                     .find(|o| o.action.starts_with(&format!("project/{id}/")))
-                    .cloned(),
+                    .cloned()
+                    .or_else(|| {
+                        self.store
+                            .as_ref()
+                            .and_then(|s| s.recent_project_operation(id))
+                    }),
             })
             .collect();
         LocalSnapshot {
+            api_version: state::API_VERSION.into(),
+            node_id: self.node_id().to_owned(),
+            boot_id: self.events.boot_id().to_owned(),
+            revision: self.events.revision(),
+            observed_at: state::unix_secs(),
             first: environments[0].clone(),
             projects,
             environments,
@@ -253,11 +317,26 @@ impl Fleet {
         action: &str,
         selection: Option<Selection>,
     ) -> Result<Operation, String> {
+        self.submit_environment_with_request(id, action, selection, None)
+            .map_err(SubmitError::into_message)
+    }
+    pub fn submit_environment_with_request(
+        &self,
+        id: &str,
+        action: &str,
+        selection: Option<Selection>,
+        request_id: Option<&str>,
+    ) -> Result<Operation, SubmitError> {
         self.environment(id)
-            .ok_or("unknown configured environment")?
-            .submit_selection(action, selection)
+            .ok_or_else(|| SubmitError::NotFound("unknown configured environment".into()))?
+            .submit_selection_with_request(action, selection, request_id)
     }
     pub fn operation(&self, id: &str) -> Option<Operation> {
+        if let Some(store) = &self.store
+            && let Some(op) = store.get_operation(id)
+        {
+            return Some(op);
+        }
         self.operations
             .lock()
             .unwrap()
@@ -266,16 +345,44 @@ impl Fleet {
             .cloned()
             .or_else(|| self.environments.values().find_map(|m| m.operation(id)))
     }
+    pub fn operation_by_request_id(&self, request_id: &str) -> Option<Operation> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.get_by_request_id(request_id))
+            .or_else(|| {
+                self.operations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o.request_id.as_deref() == Some(request_id))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.environments
+                    .values()
+                    .find_map(|m| m.operation_by_request_id(request_id))
+            })
+    }
     pub fn submit(
         self: &Arc<Self>,
         project: &str,
         service: Option<&str>,
         action: &str,
     ) -> Result<Operation, String> {
+        self.submit_with_request(project, service, action, None)
+            .map_err(SubmitError::into_message)
+    }
+    pub fn submit_with_request(
+        self: &Arc<Self>,
+        project: &str,
+        service: Option<&str>,
+        action: &str,
+        request_id: Option<&str>,
+    ) -> Result<Operation, SubmitError> {
         let (_, gate) = self
             .projects
             .get(project)
-            .ok_or("unknown configured project")?;
+            .ok_or_else(|| SubmitError::NotFound("unknown configured project".into()))?;
         let members = self.members(project);
         let affected: Vec<_> = members
             .iter()
@@ -283,22 +390,80 @@ impl Fleet {
             .cloned()
             .collect();
         if affected.is_empty() {
-            return Err("unknown configured service".into());
+            return Err(SubmitError::NotFound("unknown configured service".into()));
         }
         if !matches!(action, "start" | "stop") {
-            return Err("invalid action".into());
+            return Err(SubmitError::Invalid("invalid action".into()));
         }
-        // Project first, then environments in BTreeMap ID order. No waiting and RAII releases on every failure.
-        let project_guard = gate.acquire()?;
-        let guards = members
-            .iter()
-            .map(|m| m.acquire_environment())
-            .collect::<Result<Vec<_>, _>>()?;
-        let op = Operation {
-            id: format!("project:{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
-            action: format!("project/{project}/{}/{action}", service.unwrap_or("*")),
-            state: "running".into(),
-            error: None,
+        if let Some(rid) = request_id {
+            state::validate_uuid(rid).map_err(SubmitError::Invalid)?;
+        }
+        let target = format!("project/{project}/{}", service.unwrap_or("*"));
+        let full_action = format!("{target}/{action}");
+        let (op, project_guard, guards) = if let Some(store) = &self.store {
+            let _admission = self.admission.lock().unwrap();
+            let fingerprint = state::canonical_fingerprint(&target, action, None);
+            if let Some(rid) = request_id {
+                match store.check_request(rid, &fingerprint) {
+                    DedupOutcome::New => {}
+                    DedupOutcome::Existing(existing) => return Ok(existing),
+                    DedupOutcome::PayloadConflict => {
+                        return Err(SubmitError::Conflict(
+                            "request_id already used with different payload".into(),
+                        ));
+                    }
+                }
+            }
+            // Project first, then environments in BTreeMap ID order. No waiting and RAII releases on every failure.
+            let project_guard = gate.acquire().map_err(SubmitError::Busy)?;
+            let guards = members
+                .iter()
+                .map(|m| m.acquire_environment())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(SubmitError::Busy)?;
+            let op_id = Uuid::new_v4().to_string();
+            let req_id = request_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let now = state::unix_secs();
+            let accepted = DurableOperation {
+                id: op_id.clone(),
+                node_id: store.node_id().to_owned(),
+                request_id: req_id,
+                fingerprint,
+                target,
+                action: full_action,
+                state: "accepted".into(),
+                error: None,
+                created_at: now,
+                updated_at: now,
+                boot_id: store.boot_id().to_owned(),
+                launch_nonce: None,
+            };
+            store
+                .record_accepted(accepted)
+                .map_err(SubmitError::Storage)?;
+            let running = store
+                .update_operation(&op_id, "running", None, None)
+                .map_err(SubmitError::Storage)?;
+            (running.to_operation(), project_guard, guards)
+        } else {
+            // Project first, then environments in BTreeMap ID order. No waiting and RAII releases on every failure.
+            let project_guard = gate.acquire().map_err(SubmitError::Busy)?;
+            let guards = members
+                .iter()
+                .map(|m| m.acquire_environment())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(SubmitError::Busy)?;
+            let op = Operation {
+                id: format!("project:{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
+                action: full_action,
+                state: "running".into(),
+                error: None,
+                request_id: request_id.map(str::to_owned),
+                node_id: None,
+            };
+            (op, project_guard, guards)
         };
         {
             let mut records = self.operations.lock().unwrap();
@@ -306,13 +471,22 @@ impl Fleet {
                 let completed = records
                     .iter()
                     .position(|o| o.state != "running")
-                    .ok_or("operation capacity busy")?;
+                    .ok_or_else(|| SubmitError::Busy("operation capacity busy".into()))?;
                 records.remove(completed);
             }
             records.push_back(op.clone());
         }
+        self.events.publish(
+            "operation_changed",
+            self.node_id(),
+            Some(project.to_owned()),
+            Some(op.id.clone()),
+        );
+        self.events
+            .publish("snapshot_changed", self.node_id(), None, None);
         let fleet = self.clone();
         let id = op.id.clone();
+        let project_id = project.to_owned();
         let service = service.map(str::to_owned);
         let start = action == "start";
         thread::spawn(move || {
@@ -350,19 +524,91 @@ impl Fleet {
             for m in &affected {
                 m.refresh_control(result.as_ref().err());
             }
-            let mut records = fleet.operations.lock().unwrap();
-            let record = records.iter_mut().find(|o| o.id == id).unwrap();
-            record.state = if result.is_ok() {
+            let final_state = if result.is_ok() {
                 "succeeded"
             } else {
                 "failed"
+            };
+            let mut err_msg = result.err();
+            if let Some(store) = &fleet.store
+                && let Err(store_err) =
+                    store.update_operation(&id, final_state, err_msg.clone(), None)
+            {
+                let suffix = format!("storage_unavailable: {store_err}");
+                err_msg = Some(match err_msg {
+                    Some(prev) => format!("{prev}; {suffix}"),
+                    None => suffix,
+                });
             }
-            .into();
-            record.error = result.err();
+            let mut records = fleet.operations.lock().unwrap();
+            let record = records.iter_mut().find(|o| o.id == id).unwrap();
+            record.state = final_state.into();
+            record.error = err_msg;
             drop(records);
             drop(guards);
             drop(project_guard);
+            fleet.events.publish(
+                "operation_changed",
+                fleet.node_id(),
+                Some(project_id),
+                Some(id),
+            );
+            fleet
+                .events
+                .publish("snapshot_changed", fleet.node_id(), None, None);
         });
         Ok(op)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docker::Container;
+    use localbyte_protocol::{Command, Status};
+
+    struct DummyBackend;
+    impl Backend for DummyBackend {
+        fn container(&self, _: bool) -> Result<Container, String> {
+            Ok(Container {
+                id: "dummy".into(),
+                running: false,
+            })
+        }
+        fn connect(&self, _: &Container, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn request(&self, _: &Container, _: Command) -> Result<Status, String> {
+            Ok(Status::default())
+        }
+        fn preflight(&self, _: &Container, _: &localbyte_protocol::Launch) -> Result<(), String> {
+            Ok(())
+        }
+        fn healthy(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn local_snapshot_serde_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("compose.yml"), b"services: {}").unwrap();
+        std::fs::write(root.join("runner"), b"fake").unwrap();
+        std::fs::write(root.join("model.gguf"), b"fake").unwrap();
+        let mut c: Config = toml::from_str(include_str!("../tests/single.example.toml")).unwrap();
+        c.runner_binary = root.join("runner").to_str().unwrap().into();
+        c.environment.compose_file = root.join("compose.yml").to_str().unwrap().into();
+        c.environment.models_host_path = root.to_str().unwrap().into();
+        c.environment.model = "model.gguf".into();
+        let fleet = Fleet::single(Manager::new(c, Arc::new(DummyBackend)));
+        let snap = fleet.snapshot();
+        let json = serde_json::to_vec(&snap).unwrap();
+        let decoded: LocalSnapshot = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded.node_id, snap.node_id);
+        assert_eq!(decoded.api_version, "1.1");
+        assert_eq!(decoded.environments.len(), 1);
+        assert_eq!(decoded.projects.len(), 1);
+        assert_eq!(decoded.first.environment, "llama-main");
     }
 }

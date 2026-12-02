@@ -213,6 +213,7 @@ esac
     let child = Command::new(env!("CARGO_BIN_EXE_localbyte"))
         .args(["--config", root.join("config.toml").to_str().unwrap()])
         .env("PATH", root)
+        .env("XDG_STATE_HOME", root.join("state"))
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()

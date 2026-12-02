@@ -1,79 +1,575 @@
 import { render } from 'preact';
-import { SelectionControls } from './selection';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import {
+  ApiRequestError,
+  createRequestId,
+  nodeActionPath,
+  nodeOperationPath,
+  nodeRequestPath,
+  nodeSnapshotPath,
+  request,
+  type LocalSnapshot,
+  type NodeSummary,
+  type NodesResponse,
+  type Operation,
+  type PeerSnapshotResponse,
+  type PeerStatus,
+  type Selection,
+  type Snapshot,
+} from './api';
 import { ContainerControls } from './controls';
-import { useEffect, useState } from 'preact/hooks';
-import { request, actionPath, type LocalSnapshot, type Snapshot, type Operation, type Selection } from './api';
-function EnvironmentView({ snapshot, blocked, act }: { snapshot: Snapshot; blocked: boolean; act: (path: string, selection?: Selection) => Promise<void> }) {
-  const [version, setVersion] = useState('');
-  const [model, setModel] = useState('');
-  const chosenVersion = version || snapshot.version;
-  const chosenModel = model || snapshot.models.find(m => m.path === snapshot.model)?.id || '';
-  const valid = snapshot.versions.includes(chosenVersion) && snapshot.models.some(m => m.id === chosenModel);
+import { subscribeEvents } from './events';
+import { SelectionControls } from './selection';
+
+interface SelectionDraft {
+  version?: string;
+  model?: string;
+}
+
+interface TrackedSubmission {
+  nodeId: string;
+  requestId: string;
+  projectId: string;
+  operation?: Operation;
+  uncertain: boolean;
+  message?: string;
+}
+
+function isOperationActive(state?: string): boolean {
+  return state === 'accepted' || state === 'running' || state === 'queued';
+}
+
+function formatTimestamp(ts: number | null | undefined): string {
+  if (ts === null || ts === undefined) return 'never';
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  return new Date(ms).toLocaleTimeString();
+}
+
+function statusBadgeClass(status: PeerStatus): string {
+  return `badge badge-${status}`;
+}
+
+function pickObservedOperation(
+  polled: Operation | undefined,
+  snapshot: LocalSnapshot | null | undefined,
+): Operation | undefined {
+  if (!polled) return undefined;
+  const fromSnapshot = snapshot
+    ? snapshot.projects
+        .map(p => p.operation)
+        .concat(snapshot.environments.map(e => e.operation))
+        .find(o => o?.id === polled.id)
+    : undefined;
+  if (fromSnapshot && isOperationActive(polled.state) && !isOperationActive(fromSnapshot.state)) {
+    return fromSnapshot;
+  }
+  return polled;
+}
+
+function extractOperation(payload: unknown): Operation | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as Record<string, unknown>;
+  if ('operation' in record) {
+    const inner = record.operation;
+    if (inner && typeof inner === 'object' && 'id' in inner && 'state' in inner) {
+      return inner as Operation;
+    }
+    return null;
+  }
+  if (typeof record.id === 'string' && typeof record.state === 'string') {
+    return payload as Operation;
+  }
+  return null;
+}
+
+function EnvironmentView({
+  nodeId,
+  snapshot,
+  blocked,
+  draft,
+  onDraftChange,
+  act,
+}: {
+  nodeId: string;
+  snapshot: Snapshot;
+  blocked: boolean;
+  draft?: SelectionDraft;
+  onDraftChange: (key: string, patch: SelectionDraft) => void;
+  act: (nodeId: string, path: string, projectId: string, selection?: Selection) => Promise<void>;
+}) {
+  const draftKey = `${nodeId}:${snapshot.environment}`;
+  const chosenVersion = draft?.version ?? snapshot.version;
+  const chosenModel =
+    draft?.model ?? snapshot.models.find(m => m.path === snapshot.model)?.id ?? '';
+  const valid =
+    snapshot.versions.includes(chosenVersion) &&
+    snapshot.models.some(m => m.id === chosenModel);
   const modelName = (id: string) => snapshot.models.find(m => m.id === id)?.path ?? id;
   const busy = blocked || snapshot.busy;
-  return <section>
-    <h3>Environment {snapshot.environment} · project {snapshot.project} · service {snapshot.service}</h3>
-    <SelectionControls snapshot={snapshot} version={chosenVersion} model={chosenModel} busy={busy} onVersion={setVersion} onModel={setModel} />
-    {snapshot.inventory_error && <p role="alert">Inventory: {snapshot.inventory_error}</p>}
-    {snapshot.requested && <p>Requested: {snapshot.requested.version} / {modelName(snapshot.requested.model)}</p>}
-    <dl><dt>Container</dt><dd>{snapshot.container}</dd><dt>Server</dt><dd>{snapshot.server}{snapshot.busy ? ' (busy)' : ''}</dd></dl>
-    <p>Active: {snapshot.active ? `${snapshot.active.version} / ${modelName(snapshot.active.model)}` : 'none confirmed ready'}</p>
-    <button disabled={busy || !valid} onClick={() => void act(actionPath(snapshot.environment, 'start'), { version: chosenVersion, model: chosenModel })}>Start / switch server: {snapshot.environment}</button>
-    <button disabled={busy} onClick={() => void act(actionPath(snapshot.environment, 'stop'))}>Stop server: {snapshot.environment} (keep container)</button>
-    <p>Switching interrupts requests. Failure leaves the server stopped; no rollback.</p>
-    {snapshot.operation && <p>Operation {snapshot.operation.id}: {snapshot.operation.action} — {snapshot.operation.state}</p>}
-    {(snapshot.error || snapshot.operation?.error) && <p role="alert">{snapshot.error || snapshot.operation?.error}</p>}
-    {snapshot.runner?.diagnostics && <details><summary>Bounded runner diagnostics</summary><pre>{snapshot.runner.diagnostics}</pre></details>}
-  </section>;
+
+  return (
+    <section class="env-card">
+      <h4>
+        Environment {snapshot.environment} · project {snapshot.project} · service {snapshot.service}
+      </h4>
+      <SelectionControls
+        snapshot={snapshot}
+        version={chosenVersion}
+        model={chosenModel}
+        busy={busy}
+        onVersion={version => onDraftChange(draftKey, { version })}
+        onModel={model => onDraftChange(draftKey, { model })}
+      />
+      {snapshot.inventory_error && <p role="alert">Inventory: {snapshot.inventory_error}</p>}
+      {snapshot.requested && (
+        <p>
+          Requested: {snapshot.requested.version} / {modelName(snapshot.requested.model)}
+        </p>
+      )}
+      <dl>
+        <dt>Container</dt>
+        <dd>{snapshot.container}</dd>
+        <dt>Server</dt>
+        <dd>
+          {snapshot.server}
+          {snapshot.busy ? ' (busy)' : ''}
+        </dd>
+      </dl>
+      <p>
+        Active:{' '}
+        {snapshot.active
+          ? `${snapshot.active.version} / ${modelName(snapshot.active.model)}`
+          : 'none confirmed ready'}
+      </p>
+      <button
+        disabled={busy || !valid}
+        onClick={() =>
+          void act(nodeId, nodeActionPath(nodeId, snapshot.environment, 'start'), snapshot.project, {
+            version: chosenVersion,
+            model: chosenModel,
+          })
+        }
+      >
+        Start / switch server: {snapshot.environment}
+      </button>
+      <button
+        disabled={busy}
+        onClick={() =>
+          void act(nodeId, nodeActionPath(nodeId, snapshot.environment, 'stop'), snapshot.project)
+        }
+      >
+        Stop server: {snapshot.environment} (keep container)
+      </button>
+      <p class="hint">Switching interrupts requests. Failure leaves the server stopped; no rollback.</p>
+      {snapshot.operation && (
+        <p>
+          Operation {snapshot.operation.id}: {snapshot.operation.action} — {snapshot.operation.state}
+        </p>
+      )}
+      {(snapshot.error || snapshot.operation?.error) && (
+        <p role="alert">{snapshot.error || snapshot.operation?.error}</p>
+      )}
+      {snapshot.runner?.diagnostics && (
+        <details>
+          <summary>Bounded runner diagnostics</summary>
+          <pre>{snapshot.runner.diagnostics}</pre>
+        </details>
+      )}
+    </section>
+  );
 }
+
+function NodeCard({
+  node,
+  peerSnapshot,
+  pending,
+  drafts,
+  onDraftChange,
+  activeOperationProject,
+  act,
+}: {
+  node: NodeSummary;
+  peerSnapshot?: PeerSnapshotResponse;
+  pending: boolean;
+  drafts: Record<string, SelectionDraft>;
+  onDraftChange: (key: string, patch: SelectionDraft) => void;
+  activeOperationProject?: string;
+  act: (nodeId: string, path: string, projectId: string, selection?: Selection) => Promise<void>;
+}) {
+  const effectiveStatus = peerSnapshot?.status ?? node.status;
+  const effectiveStale = node.stale || (peerSnapshot?.stale ?? false);
+  const effectiveLastSeen = peerSnapshot?.last_seen ?? node.last_seen;
+  const effectiveError = peerSnapshot?.error ?? node.error;
+  const nodeBlocked = effectiveStale || effectiveStatus !== 'online';
+  const snapshot = peerSnapshot?.snapshot ?? null;
+
+  return (
+    <section class={`node-card${nodeBlocked ? ' node-card-stale' : ''}`}>
+      <header class="node-header">
+        <div>
+          <h2>{node.name || snapshot?.node || node.node_id}</h2>
+          <p class="node-meta">
+            <code>{node.node_id}</code> · API {node.api_version}
+            {node.endpoint ? ` · ${node.endpoint}` : ''}
+          </p>
+        </div>
+        <div class="badge-group">
+          <span class="badge badge-role">{node.is_local ? 'local' : 'peer'}</span>
+          <span class={statusBadgeClass(effectiveStatus)}>{effectiveStatus}</span>
+          {effectiveStale && <span class="badge badge-stale">STALE</span>}
+          <span class="badge badge-time">last seen: {formatTimestamp(effectiveLastSeen)}</span>
+        </div>
+      </header>
+
+      {nodeBlocked && (
+        <div class="stale-banner" role="alert">
+          Last-known snapshot is stale ({effectiveStatus}). Mutations are disabled and never queued.
+          {effectiveError ? ` Details: ${effectiveError}` : ''}
+        </div>
+      )}
+
+      {!nodeBlocked && effectiveError && <p role="alert">{effectiveError}</p>}
+
+      {!snapshot ? (
+        <p class="hint">Snapshot unavailable for this node.</p>
+      ) : (
+        <>
+          <p class="hint">
+            Observed at {formatTimestamp(snapshot.observed_at)} · Container Start never starts
+            inference. Container Stop first stops owned servers; containers are preserved.
+          </p>
+          {snapshot.projects.map(project => {
+            const projectBlocked =
+              nodeBlocked ||
+              pending ||
+              project.busy ||
+              activeOperationProject === project.id;
+            return (
+              <section key={project.id} class="project-card">
+                <h3>
+                  Project {project.id} · Compose {project.project_name}
+                </h3>
+                <p class="node-meta">{project.compose_file}</p>
+                <ContainerControls
+                  nodeId={node.node_id}
+                  project={project}
+                  busy={projectBlocked}
+                  onAction={path => void act(node.node_id, path, project.id)}
+                />
+                {project.operation && (
+                  <p>
+                    Operation {project.operation.id}: {project.operation.action} —{' '}
+                    {project.operation.state} {project.operation.error}
+                  </p>
+                )}
+                {snapshot.environments
+                  .filter(e => e.project === project.id)
+                  .map(e => (
+                    <div key={`${node.node_id}:${e.environment}`} class="env-group">
+                      <ContainerControls
+                        nodeId={node.node_id}
+                        project={project}
+                        service={e.service}
+                        busy={projectBlocked}
+                        onAction={path => void act(node.node_id, path, project.id)}
+                      />
+                      <EnvironmentView
+                        nodeId={node.node_id}
+                        snapshot={e}
+                        blocked={projectBlocked}
+                        draft={drafts[`${node.node_id}:${e.environment}`]}
+                        onDraftChange={onDraftChange}
+                        act={act}
+                      />
+                    </div>
+                  ))}
+              </section>
+            );
+          })}
+        </>
+      )}
+    </section>
+  );
+}
+
 function App() {
-  const [snapshot, setSnapshot] = useState<LocalSnapshot>();
+  const [nodesData, setNodesData] = useState<NodesResponse>();
+  const [peerSnapshots, setPeerSnapshots] = useState<Record<string, PeerSnapshotResponse>>({});
+  const [drafts, setDrafts] = useState<Record<string, SelectionDraft>>({});
+  const [sseConnected, setSseConnected] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [operation, setOperation] = useState<Operation>();
-  const [operationProject, setOperationProject] = useState('');
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const next = await request<LocalSnapshot>('/api/v1/local/snapshot');
-        if (alive) setSnapshot(next);
-      } catch (e) { if (alive) { setError(String(e)); setSnapshot(undefined); } }
-      if (alive) timer = setTimeout(poll, 2000);
-    };
-    void poll();
-    return () => { alive = false; clearTimeout(timer); };
+  const [checkingOutcome, setCheckingOutcome] = useState(false);
+  const [trackedSubmission, setTrackedSubmission] = useState<TrackedSubmission>();
+  const resyncSeq = useRef(0);
+
+  const resync = useCallback(async () => {
+    const seq = ++resyncSeq.current;
+    try {
+      const nodesResp = await request<NodesResponse>('/api/v1/nodes');
+      if (seq !== resyncSeq.current) return;
+      setNodesData(nodesResp);
+      setError('');
+
+      const settled = await Promise.allSettled(
+        nodesResp.nodes.map(async node => {
+          const snap = await request<PeerSnapshotResponse>(nodeSnapshotPath(node.node_id));
+          return [node.node_id, snap] as const;
+        }),
+      );
+      if (seq !== resyncSeq.current) return;
+
+      setPeerSnapshots(prev => {
+        const next: Record<string, PeerSnapshotResponse> = {};
+        for (let i = 0; i < nodesResp.nodes.length; i++) {
+          const node = nodesResp.nodes[i];
+          const result = settled[i];
+          if (result.status === 'fulfilled') {
+            next[node.node_id] = result.value[1];
+          } else if (prev[node.node_id]) {
+            next[node.node_id] = {
+              ...prev[node.node_id],
+              stale: true,
+              error: String(result.reason),
+            };
+          }
+        }
+        return next;
+      });
+    } catch (e) {
+      if (seq === resyncSeq.current) {
+        setError(String(e));
+      }
+    }
   }, []);
-  async function act(path: string, selection?: Selection) {
-    setPending(true); setError('');
-    const target = snapshot?.environments.find(e => path === actionPath(e.environment, 'start') || path === actionPath(e.environment, 'stop'))?.project
-      ?? snapshot?.projects.find(p => path.startsWith(`/api/v1/local/projects/${encodeURIComponent(p.id)}/`))?.id ?? '';
-    try { setOperation(await request<Operation>(path, true, fetch, selection)); setOperationProject(target); }
-    catch (e) { setError(`${String(e)}. Outcome may be unknown; refresh status, do not blindly retry.`); }
-    finally { setPending(false); }
+
+  useEffect(() => {
+    return subscribeEvents('/api/v1/events', {
+      onResync: resync,
+      onConnection: setSseConnected,
+    });
+  }, [resync]);
+
+  useEffect(() => {
+    if (sseConnected) return;
+    const timer = setInterval(() => {
+      void resync();
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [sseConnected, resync]);
+
+  const activeSubOp = trackedSubmission?.operation;
+  useEffect(() => {
+    if (!trackedSubmission || !activeSubOp || !isOperationActive(activeSubOp.state)) {
+      return;
+    }
+    const { nodeId, requestId } = trackedSubmission;
+    const opId = activeSubOp.id;
+    let alive = true;
+    const timer = setTimeout(async () => {
+      try {
+        const nextOp = await request<Operation>(nodeOperationPath(nodeId, opId));
+        if (!alive) return;
+        setTrackedSubmission(prev =>
+          prev && prev.requestId === requestId ? { ...prev, operation: nextOp } : prev,
+        );
+        if (!isOperationActive(nextOp.state)) {
+          void resync();
+        }
+      } catch {
+        // Keep operation state; SSE or next poll/resync will reconcile.
+      }
+    }, 1000);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [trackedSubmission?.nodeId, trackedSubmission?.requestId, activeSubOp?.id, activeSubOp?.state, resync]);
+
+  function handleDraftChange(key: string, patch: SelectionDraft) {
+    setDrafts(prev => ({
+      ...prev,
+      [key]: { ...prev[key], ...patch },
+    }));
   }
-  // Reconcile the accepted operation through snapshots; never resubmit a mutation.
-  const observed = snapshot?.projects.map(p => p.operation).concat(snapshot.environments.map(e => e.operation)).find(o => o?.id === operation?.id) ?? operation;
-  return <main>
-    <h1>localbyte</h1><p>Local projects, environments, versions and models · trusted LAN only</p>
-    {error && <p role="alert">{error}</p>}
-    {observed && <p>Last submitted operation {observed.id}: {observed.state} {observed.error}</p>}
-    {!snapshot ? <p>Status unavailable / connecting…</p> : <>
-      <h2>{snapshot.node}</h2>
-      <p>Container Start never starts inference. Container Stop first stops owned servers; containers are preserved.</p>
-      {snapshot.projects.map(project => <section key={project.id}>
-        <h2>Project {project.id} · Compose {project.project_name}</h2>
-        <p>{project.compose_file}</p>
-        <ContainerControls project={project} busy={pending || project.busy || (observed?.state === 'running' && operationProject === project.id)} onAction={path => void act(path)} />
-        {project.operation && <p>Operation {project.operation.id}: {project.operation.action} — {project.operation.state} {project.operation.error}</p>}
-        {snapshot.environments.filter(e => e.project === project.id).map(e => <div key={e.environment}>
-          <ContainerControls project={project} service={e.service} busy={pending || project.busy || (observed?.state === 'running' && operationProject === project.id)} onAction={path => void act(path)} />
-          <EnvironmentView snapshot={e} blocked={pending || project.busy || (observed?.state === 'running' && operationProject === project.id)} act={act} />
-        </div>)}
-      </section>)}
-    </>}
-    <p>No automatic startup or retries. Server controls only signal runner-owned processes. Project Stop affects every service in its Compose project.</p>
-  </main>;
+
+  async function act(
+    nodeId: string,
+    path: string,
+    projectId: string,
+    selection?: Selection,
+  ) {
+    const requestId = createRequestId();
+    setPending(true);
+    setError('');
+    setTrackedSubmission({ nodeId, requestId, projectId, uncertain: false });
+    try {
+      const op = await request<Operation>(path, true, fetch, selection, requestId);
+      setTrackedSubmission({
+        nodeId,
+        requestId,
+        projectId,
+        operation: op,
+        uncertain: false,
+      });
+    } catch (e) {
+      const isUncertain =
+        !(e instanceof ApiRequestError) ||
+        e.status === 504 ||
+        e.code === 'peer_timeout_uncertain';
+      if (isUncertain) {
+        const detail = `${String(e)}. Outcome is uncertain; check outcome using request ID without re-sending.`;
+        setTrackedSubmission({
+          nodeId,
+          requestId,
+          projectId,
+          uncertain: true,
+          message: detail,
+        });
+        setError(detail);
+      } else {
+        setTrackedSubmission(undefined);
+        setError(String(e));
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function checkOutcome() {
+    if (!trackedSubmission) return;
+    const { nodeId, requestId } = trackedSubmission;
+    setCheckingOutcome(true);
+    setError('');
+    try {
+      const res = await request<unknown>(nodeRequestPath(nodeId, requestId));
+      const op = extractOperation(res);
+      if (op) {
+        setTrackedSubmission(prev =>
+          prev && prev.requestId === requestId
+            ? { ...prev, operation: op, uncertain: false, message: undefined }
+            : prev,
+        );
+      } else {
+        setTrackedSubmission(prev =>
+          prev && prev.requestId === requestId
+            ? {
+                ...prev,
+                uncertain: false,
+                message: `No active operation recorded for request ${requestId}.`,
+              }
+            : prev,
+        );
+      }
+      void resync();
+    } catch (e) {
+      if (e instanceof ApiRequestError && e.status === 404) {
+        const msg = `No operation found for request ${requestId}; the request was not accepted by node ${nodeId}.`;
+        setTrackedSubmission(prev =>
+          prev && prev.requestId === requestId
+            ? { ...prev, uncertain: false, message: msg }
+            : prev,
+        );
+        void resync();
+      } else {
+        const msg = `Outcome check failed: ${String(e)}. You can try Check outcome again.`;
+        setTrackedSubmission(prev =>
+          prev && prev.requestId === requestId ? { ...prev, uncertain: true, message: msg } : prev,
+        );
+        setError(msg);
+      }
+    } finally {
+      setCheckingOutcome(false);
+    }
+  }
+
+  const observedOp = trackedSubmission
+    ? pickObservedOperation(
+        trackedSubmission.operation,
+        peerSnapshots[trackedSubmission.nodeId]?.snapshot,
+      )
+    : undefined;
+
+  return (
+    <main>
+      <header class="topbar">
+        <div>
+          <h1>localbyte</h1>
+          <p class="node-meta">
+            Multi-node projects, environments, versions and models · trusted LAN only
+          </p>
+        </div>
+        <div class="badge-group">
+          <span class={`badge ${sseConnected ? 'badge-online' : 'badge-offline'}`}>
+            {sseConnected ? 'SSE connected' : 'SSE disconnected · 10s poll'}
+          </span>
+        </div>
+      </header>
+
+      {nodesData && (
+        <nav class="node-summary-bar" aria-label="Fleet nodes">
+          {nodesData.nodes.map(node => (
+            <div key={node.node_id} class="node-chip">
+              <strong>{node.name || node.node_id}</strong>
+              <span class="badge badge-role">{node.is_local ? 'local' : 'peer'}</span>
+              <span class={statusBadgeClass(node.status)}>{node.status}</span>
+              {node.stale && <span class="badge badge-stale">STALE</span>}
+              <span class="badge badge-time">{formatTimestamp(node.last_seen)}</span>
+            </div>
+          ))}
+        </nav>
+      )}
+
+      {error && <p role="alert">{error}</p>}
+
+      {trackedSubmission && (
+        <section
+          class={`submission-banner${trackedSubmission.uncertain ? ' uncertain-banner' : ''}`}
+        >
+          <p>
+            Request <code>{trackedSubmission.requestId}</code> on node{' '}
+            <code>{trackedSubmission.nodeId}</code>
+            {observedOp
+              ? ` — Operation ${observedOp.id}: ${observedOp.action} (${observedOp.state})${observedOp.error ? ` — ${observedOp.error}` : ''}`
+              : trackedSubmission.message
+                ? ` — ${trackedSubmission.message}`
+                : ' — submitting…'}
+          </p>
+          {trackedSubmission.uncertain && (
+            <button disabled={checkingOutcome} onClick={() => void checkOutcome()}>
+              {checkingOutcome ? 'Checking outcome…' : 'Check outcome'}
+            </button>
+          )}
+        </section>
+      )}
+
+      {!nodesData ? (
+        <p>Status unavailable / connecting…</p>
+      ) : (
+        nodesData.nodes.map(node => (
+          <NodeCard
+            key={node.node_id}
+            node={node}
+            peerSnapshot={peerSnapshots[node.node_id]}
+            pending={pending}
+            drafts={drafts}
+            onDraftChange={handleDraftChange}
+            activeOperationProject={
+              trackedSubmission?.nodeId === node.node_id && isOperationActive(observedOp?.state)
+                ? trackedSubmission.projectId
+                : undefined
+            }
+            act={act}
+          />
+        ))
+      )}
+
+      <p class="hint">
+        No automatic startup or retries. Server controls only signal runner-owned processes. Project
+        Stop affects every service in its Compose project.
+      </p>
+    </main>
+  );
 }
+
 render(<App />, document.getElementById('app')!);

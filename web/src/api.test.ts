@@ -1,9 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { request, actionPath, controlPath, type Snapshot, type Project } from './api';
+import {
+  request,
+  actionPath,
+  controlPath,
+  ApiRequestError,
+  createRequestId,
+  nodeSnapshotPath,
+  nodeActionPath,
+  nodeControlPath,
+  nodeOperationPath,
+  nodeRequestPath,
+  type Snapshot,
+  type Project,
+} from './api';
 import { ContainerControls } from './controls';
 import { SelectionControls } from './selection';
+import { subscribeEvents } from './events';
 import { toChildArray, type VNode } from 'preact';
+
 test('switch posts selected IDs literally once, never executable or filesystem input', async () => {
   const selection = { version: 'installed', model: 'opaque-hash' };
   let calls = 0;
@@ -73,4 +88,180 @@ test('snapshot read returns status and disables cache', async () => {
     return new Response(JSON.stringify({ server: 'ready' }));
   });
   assert.deepEqual(data, { server: 'ready' });
+});
+
+test('createRequestId generates valid distinct RFC 4122 v4 UUIDs', () => {
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const first = createRequestId();
+  const second = createRequestId();
+  assert.match(first, uuidV4);
+  assert.match(second, uuidV4);
+  assert.notEqual(first, second);
+});
+
+test('node-scoped path helpers encode every path segment', () => {
+  assert.equal(nodeSnapshotPath('node/1'), '/api/v1/nodes/node%2F1/snapshot');
+  assert.equal(nodeActionPath('node/1', 'env a', 'start'), '/api/v1/nodes/node%2F1/environments/env%20a/start');
+  assert.equal(nodeControlPath('node/1', 'proj/b', 'stop'), '/api/v1/nodes/node%2F1/projects/proj%2Fb/stop');
+  assert.equal(
+    nodeControlPath('node/1', 'proj/b', 'start', 'svc c'),
+    '/api/v1/nodes/node%2F1/projects/proj%2Fb/services/svc%20c/start',
+  );
+  assert.equal(nodeOperationPath('node/1', 'op/1'), '/api/v1/nodes/node%2F1/operations/op%2F1');
+  assert.equal(nodeRequestPath('node/1', 'req 1'), '/api/v1/nodes/node%2F1/requests/req%201');
+});
+
+test('request attaches request_id, parses ApiRequestError status/code, and never retries on 503/504', async () => {
+  const reqId = createRequestId();
+  let calls = 0;
+  await request(
+    nodeActionPath('n1', 'env1', 'start'),
+    true,
+    async (_, init) => {
+      calls++;
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        version: 'v1',
+        model: 'm1',
+        request_id: reqId,
+      });
+      return new Response('{}', { status: 202 });
+    },
+    { version: 'v1', model: 'm1' },
+    reqId,
+  );
+  assert.equal(calls, 1);
+
+  for (const [status, code, msg] of [
+    [503, 'peer_offline', 'peer is offline'],
+    [504, 'peer_timeout_uncertain', 'peer timed out'],
+  ] as const) {
+    let errorCalls = 0;
+    await assert.rejects(
+      request(
+        nodeActionPath('n1', 'env1', 'stop'),
+        true,
+        async () => {
+          errorCalls++;
+          return new Response(JSON.stringify({ error: msg, code }), { status });
+        },
+        undefined,
+        reqId,
+      ),
+      err => {
+        assert.ok(err instanceof ApiRequestError);
+        assert.equal(err.status, status);
+        assert.equal(err.code, code);
+        assert.equal(err.message, msg);
+        return true;
+      },
+    );
+    assert.equal(errorCalls, 1, `must not retry HTTP ${status}`);
+  }
+});
+
+test('ContainerControls uses nodeControlPath when nodeId is set and disables when busy', () => {
+  const project = { id: 'p/1', project_name: 'compose-p1' } as Project;
+  let capturedPath = '';
+  const tree = ContainerControls({
+    nodeId: 'peer/1',
+    project,
+    service: 'svc a',
+    busy: true,
+    onAction: p => {
+      capturedPath = p;
+    },
+  });
+  const buttons = toChildArray(tree.props.children) as VNode<Record<string, unknown>>[];
+  assert.equal(buttons.length, 2);
+  assert.ok(buttons.every(b => b.props.disabled === true));
+  (buttons[0].props.onClick as () => void)();
+  assert.equal(capturedPath, nodeControlPath('peer/1', 'p/1', 'start', 'svc a'));
+});
+
+test('subscribeEvents implements subscribe-then-fetch, handles boot_id/resync_required, and coalesces resyncs', async () => {
+  class FakeEventSource {
+    static latest: FakeEventSource | null = null;
+    url: string;
+    closed = false;
+    listeners = new Map<string, Array<(e: { data?: string }) => void>>();
+
+    constructor(url: string) {
+      this.url = url;
+      FakeEventSource.latest = this;
+    }
+    addEventListener(type: string, listener: (e: { data?: string }) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(listener);
+      this.listeners.set(type, list);
+    }
+    emit(type: string, payload?: unknown) {
+      const event = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const listener of this.listeners.get(type) ?? []) {
+        listener(event);
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  let resyncCount = 0;
+  let releaseFirstResync!: () => void;
+  const firstResyncGate = new Promise<void>(resolve => {
+    releaseFirstResync = resolve;
+  });
+  const connections: boolean[] = [];
+
+  const unsubscribe = subscribeEvents(
+    '/api/v1/events',
+    {
+      onResync: async () => {
+        resyncCount++;
+        if (resyncCount === 1) {
+          await firstResyncGate;
+        }
+      },
+      onConnection: connected => {
+        connections.push(connected);
+      },
+    },
+    FakeEventSource as unknown as typeof EventSource,
+  );
+
+  const source = FakeEventSource.latest!;
+  assert.equal(source.url, '/api/v1/events');
+  // Subscribe-then-fetch: initial resync started immediately while listeners are attached.
+  assert.equal(resyncCount, 1);
+
+  // Two invalidation events arrive while initial resync is in flight -> coalesced into one follow-up.
+  source.emit('snapshot_changed', { event: 'snapshot_changed', boot_id: 'b1', revision: 1, node_id: 'n1' });
+  source.emit('operation_changed', { event: 'operation_changed', boot_id: 'b1', revision: 2, node_id: 'n1' });
+
+  releaseFirstResync();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(resyncCount, 2, 'concurrent invalidations should coalesce into a single follow-up resync');
+
+  // boot_id change triggers resync.
+  source.emit('snapshot_changed', { event: 'snapshot_changed', boot_id: 'b2', revision: 1, node_id: 'n1' });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(resyncCount, 3);
+
+  // resync_required triggers resync.
+  source.emit('resync_required', { event: 'resync_required', boot_id: 'b2', revision: 2, node_id: 'n1' });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(resyncCount, 4);
+
+  // Connection error followed by open triggers reconnect resync.
+  source.emit('open');
+  source.emit('error');
+  source.emit('open');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(connections, [true, false, true]);
+  assert.equal(resyncCount, 5);
+
+  unsubscribe();
+  assert.equal(source.closed, true);
+  source.emit('snapshot_changed', { event: 'snapshot_changed', boot_id: 'b3', revision: 1, node_id: 'n1' });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(resyncCount, 5);
 });

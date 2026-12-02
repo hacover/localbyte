@@ -1,6 +1,8 @@
 use crate::{
     config::Config,
     docker::{Backend, Container},
+    events::EventBus,
+    state::{self, DedupOutcome, DurableOperation, StateStore},
 };
 use localbyte_protocol::{Command, Status};
 use serde::Serialize;
@@ -13,13 +15,56 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
+pub enum SubmitError {
+    NotFound(String),
+    Busy(String),
+    Conflict(String),
+    Invalid(String),
+    Storage(String),
+}
+impl SubmitError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::Busy(_) => "environment_busy",
+            Self::Conflict(_) => "request_conflict",
+            Self::Invalid(_) => "invalid_selection",
+            Self::Storage(_) => "storage_unavailable",
+        }
+    }
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotFound(m)
+            | Self::Busy(m)
+            | Self::Conflict(m)
+            | Self::Invalid(m)
+            | Self::Storage(m) => m,
+        }
+    }
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NotFound(m)
+            | Self::Busy(m)
+            | Self::Conflict(m)
+            | Self::Invalid(m)
+            | Self::Storage(m) => m,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct Operation {
     pub id: String,
     pub action: String,
     pub state: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +72,7 @@ pub struct Selection {
     pub version: String,
     pub model: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct Snapshot {
     pub node: String,
     pub environment: String,
@@ -52,6 +97,9 @@ pub struct Manager {
     backend: Arc<dyn Backend>,
     busy: AtomicBool,
     pub(crate) project_gate: Arc<crate::workstation::ProjectGate>,
+    store: Option<Arc<StateStore>>,
+    events: Option<Arc<EventBus>>,
+    admission: Mutex<()>,
     next_id: AtomicU64,
     snapshot: Mutex<Snapshot>,
     operations: Mutex<VecDeque<Operation>>,
@@ -74,6 +122,15 @@ impl Manager {
         config: Config,
         backend: Arc<dyn Backend>,
         project_gate: Arc<crate::workstation::ProjectGate>,
+    ) -> Arc<Self> {
+        Self::with_state(config, backend, project_gate, None, None)
+    }
+    pub(crate) fn with_state(
+        config: Config,
+        backend: Arc<dyn Backend>,
+        project_gate: Arc<crate::workstation::ProjectGate>,
+        store: Option<Arc<StateStore>>,
+        events: Option<Arc<EventBus>>,
     ) -> Arc<Self> {
         let e = &config.environment;
         let snapshot = Snapshot {
@@ -104,6 +161,9 @@ impl Manager {
             backend,
             busy: AtomicBool::new(false),
             project_gate,
+            store,
+            events,
+            admission: Mutex::new(()),
             next_id: AtomicU64::new(1),
             snapshot: Mutex::new(snapshot),
             operations: Mutex::new(VecDeque::new()),
@@ -134,9 +194,20 @@ impl Manager {
         action: &str,
         selection: Option<Selection>,
     ) -> Result<Operation, String> {
-        let gate = self.acquire()?;
+        self.submit_selection_with_request(action, selection, None)
+            .map_err(SubmitError::into_message)
+    }
+    pub fn submit_selection_with_request(
+        self: &Arc<Self>,
+        action: &str,
+        selection: Option<Selection>,
+        request_id: Option<&str>,
+    ) -> Result<Operation, SubmitError> {
         if !matches!(action, "start" | "stop") {
-            return Err("invalid action".into());
+            return Err(SubmitError::Invalid("invalid action".into()));
+        }
+        if let Some(rid) = request_id {
+            state::validate_uuid(rid).map_err(SubmitError::Invalid)?;
         }
         let selected = if action == "start" {
             let selected = selection.unwrap_or_else(|| Selection {
@@ -145,20 +216,69 @@ impl Manager {
             });
             self.config
                 .environment
-                .launch_selection(&selected.version, &selected.model)?;
+                .launch_selection(&selected.version, &selected.model)
+                .map_err(SubmitError::Invalid)?;
             Some(selected)
         } else {
             None
         };
-        let op = Operation {
-            id: format!(
-                "{}-{}",
-                self.config.environment.id,
-                self.next_id.fetch_add(1, Ordering::Relaxed)
-            ),
-            action: action.into(),
-            state: "running".into(),
-            error: None,
+        let target = format!("environment:{}", self.config.environment.id);
+        let (op, gate) = if let Some(store) = &self.store {
+            let _admission = self.admission.lock().unwrap();
+            let fingerprint = state::canonical_fingerprint(&target, action, selected.as_ref());
+            if let Some(rid) = request_id {
+                match store.check_request(rid, &fingerprint) {
+                    DedupOutcome::New => {}
+                    DedupOutcome::Existing(existing) => return Ok(existing),
+                    DedupOutcome::PayloadConflict => {
+                        return Err(SubmitError::Conflict(
+                            "request_id already used with different payload".into(),
+                        ));
+                    }
+                }
+            }
+            let gate = self.acquire().map_err(SubmitError::Busy)?;
+            let op_id = Uuid::new_v4().to_string();
+            let req_id = request_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let now = state::unix_secs();
+            let accepted = DurableOperation {
+                id: op_id.clone(),
+                node_id: store.node_id().to_owned(),
+                request_id: req_id,
+                fingerprint,
+                target,
+                action: action.into(),
+                state: "accepted".into(),
+                error: None,
+                created_at: now,
+                updated_at: now,
+                boot_id: store.boot_id().to_owned(),
+                launch_nonce: None,
+            };
+            store
+                .record_accepted(accepted)
+                .map_err(SubmitError::Storage)?;
+            let running = store
+                .update_operation(&op_id, "running", None, None)
+                .map_err(SubmitError::Storage)?;
+            (running.to_operation(), gate)
+        } else {
+            let gate = self.acquire().map_err(SubmitError::Busy)?;
+            let op = Operation {
+                id: format!(
+                    "{}-{}",
+                    self.config.environment.id,
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                ),
+                action: action.into(),
+                state: "running".into(),
+                error: None,
+                request_id: request_id.map(str::to_owned),
+                node_id: None,
+            };
+            (op, gate)
         };
         {
             let mut records = self.operations.lock().unwrap();
@@ -182,41 +302,108 @@ impl Manager {
             }
             s.operation = Some(op.clone());
         }
+        if let Some(events) = &self.events {
+            let node_id = self
+                .store
+                .as_ref()
+                .map(|s| s.node_id())
+                .unwrap_or(self.config.node.name.as_str());
+            events.publish(
+                "operation_changed",
+                node_id,
+                Some(self.config.environment.id.clone()),
+                Some(op.id.clone()),
+            );
+            events.publish(
+                "snapshot_changed",
+                node_id,
+                Some(self.config.environment.id.clone()),
+                None,
+            );
+        }
         let manager = self.clone();
         let id = op.id.clone();
         let start = action == "start";
         thread::spawn(move || {
-            let result = if start {
+            let (result, launch_nonce) = if start {
                 manager.start(selected.as_ref().unwrap())
             } else {
-                manager.stop()
+                (manager.stop(), None)
             };
-            let mut records = manager.operations.lock().unwrap();
-            let record = records.iter_mut().find(|r| r.id == id).unwrap();
-            record.state = if result.is_ok() {
+            let final_state = if result.is_ok() {
                 "succeeded"
             } else {
                 "failed"
+            };
+            let mut err_msg = result.err();
+            if let Some(store) = &manager.store
+                && let Err(store_err) =
+                    store.update_operation(&id, final_state, err_msg.clone(), launch_nonce)
+            {
+                let suffix = format!("storage_unavailable: {store_err}");
+                err_msg = Some(match err_msg {
+                    Some(prev) => format!("{prev}; {suffix}"),
+                    None => suffix,
+                });
             }
-            .into();
-            record.error = result.err();
+            let mut records = manager.operations.lock().unwrap();
+            let record = records.iter_mut().find(|r| r.id == id).unwrap();
+            record.state = final_state.into();
+            record.error = err_msg;
             let mut s = manager.snapshot.lock().unwrap();
             s.operation = Some(record.clone());
             if let Some(error) = &record.error {
                 s.error = Some(error.clone());
             }
             drop(s);
-            drop(gate);
             drop(records);
+            drop(gate);
+            if let Some(events) = &manager.events {
+                let node_id = manager
+                    .store
+                    .as_ref()
+                    .map(|s| s.node_id())
+                    .unwrap_or(manager.config.node.name.as_str());
+                events.publish(
+                    "operation_changed",
+                    node_id,
+                    Some(manager.config.environment.id.clone()),
+                    Some(id),
+                );
+                events.publish(
+                    "snapshot_changed",
+                    node_id,
+                    Some(manager.config.environment.id.clone()),
+                    None,
+                );
+            }
         });
         Ok(op)
     }
     pub fn operation(&self, id: &str) -> Option<Operation> {
+        if let Some(store) = &self.store
+            && let Some(op) = store.get_operation(id)
+        {
+            return Some(op);
+        }
         self.operations
             .lock()
             .unwrap()
             .iter()
             .find(|o| o.id == id)
+            .cloned()
+    }
+    pub fn operation_by_request_id(&self, request_id: &str) -> Option<Operation> {
+        if let Some(store) = &self.store
+            && let Some(op) = store.get_by_request_id(request_id)
+        {
+            return Some(op);
+        }
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.request_id.as_deref() == Some(request_id))
             .cloned()
     }
     pub fn snapshot(self: &Arc<Self>) -> Snapshot {
@@ -344,17 +531,22 @@ impl Manager {
         self.record("running", server, Some(status.clone()));
         Ok(())
     }
-    fn start(&self, selected: &Selection) -> Result<(), String> {
-        let result = self.start_inner(selected);
+    fn start(&self, selected: &Selection) -> (Result<(), String>, Option<String>) {
+        let mut launch_nonce = None;
+        let result = self.start_inner(selected, &mut launch_nonce);
         if result.is_err() {
             // Re-observe rather than claiming failure implies stopped. A transport/cleanup failure stays unknown.
             if self.observe().is_err() {
                 self.record("unknown", "unknown", None);
             }
         }
-        result
+        (result, launch_nonce)
     }
-    fn start_inner(&self, selected: &Selection) -> Result<(), String> {
+    fn start_inner(
+        &self,
+        selected: &Selection,
+        launch_nonce: &mut Option<String>,
+    ) -> Result<(), String> {
         let e = &self.config.environment;
         let mut launch = e.launch_selection(&selected.version, &selected.model)?;
         // Attribute an uncertain start reply to this attempt, not merely the same model/version.
@@ -364,10 +556,11 @@ impl Manager {
             &mut nonce,
         )
         .map_err(|e| e.to_string())?;
-        launch.env.insert(
-            crate::config::LAUNCH_ID.into(),
-            nonce.iter().map(|b| format!("{b:02x}")).collect(),
-        );
+        let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        *launch_nonce = Some(nonce_hex.clone());
+        launch
+            .env
+            .insert(crate::config::LAUNCH_ID.into(), nonce_hex);
         let c = self.backend.container(true)?;
         self.record("running", "starting", None);
         self.backend.connect(&c, true)?;

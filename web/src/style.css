@@ -1,1 +1,184 @@
-:root { color-scheme: light dark; font-family: system-ui, sans-serif; } main { max-width: 56rem; margin: 3rem auto; padding: 1rem; } section { border: 1px solid #888; border-radius: .5rem; padding: 1.5rem; } dl { display: grid; grid-template-columns: 12rem 1fr; gap: .5rem; } dd { margin: 0; overflow-wrap: anywhere; } button { padding: .6rem 1rem; margin: .5rem .5rem .5rem 0; } [role=alert] { color: #da7030; white-space: pre-wrap; overflow-wrap: anywhere; } pre { white-space: pre-wrap; overflow-wrap: anywhere; } @media(max-width: 600px) { dl { display: block; } dt { font-weight: bold; } }
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+}
+
+main {
+  max-width: 64rem;
+  margin: 2rem auto;
+  padding: 1rem;
+}
+
+section {
+  border: 1px solid #8886;
+  border-radius: 0.5rem;
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.topbar h1 {
+  margin: 0;
+}
+
+.node-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.node-chip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid #8886;
+  border-radius: 0.5rem;
+}
+
+.node-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.node-header h2,
+.project-card h3,
+.env-card h4 {
+  margin-top: 0;
+}
+
+.node-meta,
+.hint {
+  font-size: 0.9rem;
+  opacity: 0.85;
+  margin: 0.25rem 0 0.75rem;
+}
+
+.badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid #8886;
+}
+
+.badge-role {
+  background: color-mix(in srgb, CanvasText 8%, transparent);
+}
+
+.badge-online {
+  border-color: #2e8b57;
+  color: #2e8b57;
+  background: color-mix(in srgb, #2e8b57 12%, transparent);
+}
+
+.badge-offline,
+.badge-incompatible,
+.badge-conflict {
+  border-color: #c94a38;
+  color: #c94a38;
+  background: color-mix(in srgb, #c94a38 12%, transparent);
+}
+
+.badge-probing,
+.badge-stale {
+  border-color: #c97a16;
+  color: #c97a16;
+  background: color-mix(in srgb, #c97a16 14%, transparent);
+}
+
+.badge-time {
+  font-weight: 400;
+}
+
+.node-card-stale {
+  border-color: #c97a16;
+}
+
+.stale-banner {
+  border: 1px solid #c97a16;
+  border-radius: 0.4rem;
+  padding: 0.75rem 1rem;
+  margin-bottom: 0.75rem;
+  background: color-mix(in srgb, #c97a16 12%, transparent);
+}
+
+.submission-banner {
+  border-color: #3b82f6;
+  background: color-mix(in srgb, #3b82f6 10%, transparent);
+}
+
+.uncertain-banner {
+  border-color: #c97a16;
+  background: color-mix(in srgb, #c97a16 12%, transparent);
+}
+
+.project-card {
+  margin-top: 0.75rem;
+}
+
+.env-group {
+  margin-top: 0.75rem;
+}
+
+.env-card {
+  margin-top: 0.5rem;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: 12rem 1fr;
+  gap: 0.5rem;
+}
+
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+button {
+  padding: 0.6rem 1rem;
+  margin: 0.5rem 0.5rem 0.5rem 0;
+}
+
+[role='alert'] {
+  color: #da7030;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  dl {
+    display: block;
+  }
+  dt {
+    font-weight: bold;
+  }
+}
