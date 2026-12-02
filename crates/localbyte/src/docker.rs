@@ -18,6 +18,9 @@ pub trait Backend: Send + Sync {
     fn request(&self, c: &Container, command: Rpc) -> Result<Status, String>;
     fn preflight(&self, c: &Container, launch: &localbyte_protocol::Launch) -> Result<(), String>;
     fn healthy(&self) -> bool;
+    fn compose_control(&self, _service: Option<&str>, _start: bool) -> Result<(), String> {
+        Err("Compose controls unavailable for this backend".into())
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Container {
@@ -194,6 +197,7 @@ impl Docker {
             &[
                 "ps",
                 "-aq",
+                "--no-trunc",
                 "--filter",
                 &format!("label={LABEL}project={}", e.project_name),
                 "--filter",
@@ -204,6 +208,12 @@ impl Docker {
         )?;
         let ids: Vec<_> = ids.split_whitespace().collect();
         // Do not create a missing project: without existing labels its identity is unverified.
+        if ids.is_empty() {
+            return Err(format!(
+                "container missing for Compose project {} service {}; create the configured deployment and required external infrastructure manually",
+                e.project_name, e.service
+            ));
+        }
         if ids.len() != 1 {
             return Err(format!(
                 "expected exactly one existing Compose service container, found {}; refusing project creation/replicas",
@@ -212,7 +222,13 @@ impl Docker {
         }
         let json = run("docker", &["inspect", ids[0]], None, 15)?;
         let mut values: Vec<Inspect> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        if values.len() != 1 {
+            return Err("unexpected container inspect result".into());
+        }
         let i = values.pop().ok_or("empty inspect")?;
+        if i.id != ids[0] {
+            return Err("container inspect ID mismatch".into());
+        }
         validate_identity(&self.config, &i)?;
         Ok(i)
     }
@@ -259,6 +275,11 @@ fn validate_identity(config: &Config, i: &Inspect) -> Result<(), String> {
     {
         return Err("Compose working directory mismatch".into());
     }
+    validate_container_safety(config, i)
+}
+fn validate_container_safety(config: &Config, i: &Inspect) -> Result<(), String> {
+    let e = &config.environment;
+    let canonical = |p: &str| std::fs::canonicalize(p).map_err(|err| err.to_string());
     if i.host_config.network_mode == "host"
         || !i.host_config.pid_mode.is_empty()
         || i.mounts.iter().any(|m| {
@@ -377,24 +398,35 @@ impl Backend for Docker {
         if sum.split_whitespace().next() != Some(expected) {
             return Err("runner binary hash mismatch".into());
         }
-        if !self.socket(c) {
-            // The runner's fixed lock and uncertainty marker authorize or reject initialization.
-            run(
-                "docker",
-                &["exec", "-d", &c.id, &self.binary, "daemon", STATE],
-                None,
-                15,
-            )?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !self.socket(c) {
-                if Instant::now() >= deadline {
-                    return Err("runner failed to initialize; inspect singleton/ownership marker, never delete it to retry".into());
-                }
-                thread::sleep(Duration::from_millis(100));
+        if self.socket(c) {
+            match self.request(c, Rpc::Status) {
+                Ok(_) => return Ok(()),
+                Err(error) if !install => return Err(error),
+                Err(_) => {}
             }
         }
-        self.request(c, Rpc::Status)?;
-        Ok(())
+        if !install {
+            return Err("runner unavailable; ownership unknown".into());
+        }
+        // A stopped/restarted container can retain a stale socket. Only the runner's
+        // fixed lock + uncertainty marker may authorize its replacement. Never unlink
+        // paths here and never replay a workload mutation. A live helper keeps its lock.
+        run(
+            "docker",
+            &["exec", "-d", &c.id, &self.binary, "daemon", STATE],
+            None,
+            15,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.socket(c) && self.request(c, Rpc::Status).is_ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("runner failed to initialize; inspect singleton/ownership marker, never delete it to retry".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
     fn request(&self, c: &Container, command: Rpc) -> Result<Status, String> {
         let read_only = matches!(command, Rpc::Status);
@@ -486,6 +518,111 @@ impl Backend for Docker {
         }
         Ok(())
     }
+    fn compose_control(&self, service: Option<&str>, start: bool) -> Result<(), String> {
+        let e = &self.config.environment;
+        let dir = Path::new(&e.compose_file)
+            .parent()
+            .unwrap()
+            .to_str()
+            .ok_or("non UTF-8 directory")?;
+        // Validate every existing project container, including services without a managed server.
+        let identities = || -> Result<Vec<String>, String> {
+            let raw = run(
+                "docker",
+                &[
+                    "ps",
+                    "-aq",
+                    "--no-trunc",
+                    "--filter",
+                    &format!("label={LABEL}project={}", e.project_name),
+                ],
+                None,
+                15,
+            )?;
+            let mut ids = vec![];
+            for id in raw.split_whitespace() {
+                let raw = run("docker", &["inspect", id], None, 15)?;
+                let values: Vec<Inspect> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                if values.len() != 1 {
+                    return Err("unexpected project container inspect result".into());
+                }
+                let i = &values[0];
+                if i.id != id || i.state.paused || i.state.restarting {
+                    return Err("unexpected project container ID or paused/restarting state".into());
+                }
+                let labels = &i.config.labels;
+                if labels
+                    .get(&format!("{LABEL}service"))
+                    .is_none_or(|s| !crate::config::identifier(s))
+                {
+                    return Err("missing/invalid Compose service identity".into());
+                }
+                if labels.get(&format!("{LABEL}project")) != Some(&e.project_name)
+                    || labels
+                        .get(&format!("{LABEL}oneoff"))
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                {
+                    return Err("unexpected Compose project/oneoff identity".into());
+                }
+                let file = labels
+                    .get(&format!("{LABEL}project.config_files"))
+                    .ok_or("missing Compose file label")?;
+                let working = labels
+                    .get(&format!("{LABEL}project.working_dir"))
+                    .ok_or("missing Compose working directory label")?;
+                let canonical = |p: &str| {
+                    std::fs::canonicalize(p)
+                        .map_err(|error| format!("Compose identity path {p}: {error}"))
+                };
+                if canonical(file)? != canonical(&e.compose_file)?
+                    || canonical(working)? != canonical(dir)?
+                {
+                    return Err("Compose project file/directory identity mismatch".into());
+                }
+                if service.is_none_or(|s| {
+                    labels
+                        .get(&format!("{LABEL}service"))
+                        .is_some_and(|v| v == s)
+                }) {
+                    ids.push(i.id.clone());
+                }
+            }
+            ids.sort();
+            if ids.is_empty() {
+                return Err(
+                    "Compose containers missing; refusing unverified project creation".into(),
+                );
+            }
+            Ok(ids)
+        };
+        let before = identities()?;
+        let mut args = vec![
+            "--project-directory",
+            dir,
+            "-f",
+            &e.compose_file,
+            "-p",
+            &e.project_name,
+        ];
+        if start {
+            args.extend(["up", "-d", "--no-recreate", "--no-build"]);
+            if service.is_some() {
+                args.push("--no-deps");
+            }
+        } else {
+            args.push("stop");
+        }
+        if let Some(service) = service {
+            args.push(service);
+        }
+        let result = compose(&args);
+        // Even a failed/uncertain command is never replayed; compare identities where possible.
+        let after = identities()?;
+        if before != after {
+            return Err("Compose container identity changed; ownership invalidated; refresh status, do not replay".into());
+        }
+        result.map(|_| ())
+    }
     fn healthy(&self) -> bool {
         self.client
             .get(&self.config.environment.health_url)
@@ -543,7 +680,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let compose = d.path().join("compose.yml");
         std::fs::write(&compose, "services: {}").unwrap();
-        let mut c: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        let mut c: Config = toml::from_str(include_str!("../tests/single.example.toml")).unwrap();
         c.environment.compose_file = compose.to_str().unwrap().into();
         c.environment.models_host_path = d.path().to_str().unwrap().into();
         let value = serde_json::json!({

@@ -1,4 +1,5 @@
-# Single-environment Slice 3 configuration. Restart the daemon after edits.
+# Slice 4: repeat projects/environments for genuinely configured deployments.
+# Versions share their environment's one container. Restart the daemon after edits.
 # Build a static runner first; the daemon validates ELF platform/static linkage.
 runner_binary = "/ws/localbyte/target/x86_64-unknown-linux-musl/release/localbyte-runner"
 
@@ -9,11 +10,15 @@ listen = "127.0.0.1:9140"
 # No wildcard hosts. No authentication/TLS: restrict access using a firewall.
 allowed_hosts = ["127.0.0.1:9140", "localhost:9140"]
 
-[environment]
-id = "llama-main"
+[[projects]]
+id = "llama"
 # Verified against existing container labels on 2026-12-02; do not guess project identity.
 compose_file = "/home/user/o/env/llama-cpp/docker-compose.yml"
 project_name = "llama-cpp"
+
+[[environments]]
+id = "llama-main"
+project = "llama"
 service = "llama-svc-spark-env"
 models_host_path = "/home/user/o/env/llama-cpp/models"
 models_container_path = "/workspace/models"
@@ -25,7 +30,7 @@ inference_port = 8080
 startup_timeout_secs = 300
 stop_timeout_secs = 15
 
-[[environment.versions]]
+[[environments.versions]]
 id = "installed"
 executable = "/workspace/llama.cpp/build/bin/llama-server"
 working_directory = "/workspace/llama.cpp/build/bin"

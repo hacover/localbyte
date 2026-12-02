@@ -31,7 +31,7 @@ impl Fixture {
         std::fs::write(dir.path().join("model.gguf"), b"fake").unwrap();
         std::fs::write(dir.path().join("compose.yml"), b"services: {}").unwrap();
         std::fs::write(dir.path().join("runner"), b"fake").unwrap();
-        let mut c: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        let mut c: Config = toml::from_str(include_str!("single.example.toml")).unwrap();
         c.environment.models_host_path = dir.path().to_str().unwrap().into();
         c.environment.model = "model.gguf".into();
         c.environment.compose_file = dir.path().join("compose.yml").to_str().unwrap().into();
@@ -263,8 +263,7 @@ fn switching_versions_models_failure_busy_and_reconnect() {
 fn config_validation_and_model_containment() {
     let f = Fixture::new();
     let mut c;
-    let raw =
-        include_str!("../../../config.example.toml").replace("startup_timeout_secs = 300", "");
+    let raw = include_str!("single.example.toml").replace("startup_timeout_secs = 300", "");
     let defaults: Config = toml::from_str(&raw).unwrap();
     assert_eq!(defaults.environment.startup_timeout_secs, 300);
     for flag in ["-m", "--model=/tmp/x", "-m/tmp/x"] {
@@ -309,7 +308,7 @@ fn config_validation_and_model_containment() {
     assert!(
         toml::from_str::<Config>(&format!(
             "unknown = 1\n{}",
-            include_str!("../../../config.example.toml")
+            include_str!("single.example.toml")
         ))
         .is_err()
     );
@@ -459,7 +458,10 @@ async fn api_switch_and_failed_load_do_not_restore_previous_selection() {
     for (i, version) in ["installed", "second"].into_iter().enumerate() {
         let r = app.clone().oneshot(request(version)).await.unwrap();
         assert_eq!(r.status(), StatusCode::ACCEPTED);
-        assert_eq!(wait(&manager, &(i + 1).to_string()).state, "succeeded");
+        assert_eq!(
+            wait(&manager, &format!("llama-main-{}", i + 1)).state,
+            "succeeded"
+        );
         assert_eq!(manager.snapshot().active.unwrap().version, version);
     }
     fake.health.store(false, Ordering::SeqCst);
@@ -467,7 +469,7 @@ async fn api_switch_and_failed_load_do_not_restore_previous_selection() {
     assert_eq!(r.status(), StatusCode::ACCEPTED);
     let r = app.oneshot(request("second")).await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
-    assert_eq!(wait(&manager, "3").state, "failed");
+    assert_eq!(wait(&manager, "llama-main-3").state, "failed");
     let s = manager.snapshot();
     assert_eq!(s.server, "stopped");
     assert!(s.active.is_none());
@@ -601,7 +603,7 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
         .clone()
         .oneshot(req(
             "GET",
-            "/api/v1/local/operations/1",
+            "/api/v1/local/operations/llama-main-1",
             "localhost:9140",
             None,
             false,
@@ -612,7 +614,7 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
     assert_eq!(r.status(), StatusCode::OK);
     // End the fake operation promptly; never leave background tests running.
     fake.health.store(true, Ordering::SeqCst);
-    tokio::task::spawn_blocking(move || wait(&manager, "1"))
+    tokio::task::spawn_blocking(move || wait(&manager, "llama-main-1"))
         .await
         .unwrap();
 }

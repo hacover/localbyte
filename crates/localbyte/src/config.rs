@@ -26,7 +26,11 @@ pub struct Node {
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     pub id: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
     pub compose_file: String,
+    #[serde(default)]
     pub project_name: String,
     pub service: String,
     pub models_host_path: String,
@@ -64,7 +68,7 @@ fn absolute(s: &str) -> bool {
             .components()
             .any(|c| matches!(c, Component::ParentDir))
 }
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('-')

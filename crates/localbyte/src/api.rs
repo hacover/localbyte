@@ -1,4 +1,4 @@
-use crate::operations::Manager;
+use crate::{operations::Manager, workstation::Fleet};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -24,6 +24,9 @@ struct Start {
     model: Option<String>,
 }
 pub fn router(manager: Arc<Manager>) -> Router {
+    fleet_router(Fleet::single(manager))
+}
+pub fn fleet_router(manager: Arc<Fleet>) -> Router {
     Router::new()
         .route(
             "/",
@@ -56,23 +59,22 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/api/v1/local/environments/{id}/start", post(start))
         .route("/api/v1/local/environments/{id}/stop", post(stop))
         .route("/api/v1/local/operations/{id}", get(operation))
+        .route("/api/v1/local/projects/{id}/{action}", post(project))
+        .route(
+            "/api/v1/local/projects/{id}/services/{service}/{action}",
+            post(service),
+        )
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn_with_state(manager.clone(), guard))
         .with_state(manager)
 }
-async fn guard(State(m): State<Arc<Manager>>, req: Request, next: Next) -> Response {
+async fn guard(State(m): State<Arc<Fleet>>, req: Request, next: Next) -> Response {
     let h = req.headers();
     let host = h
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !m
-        .config
-        .node
-        .allowed_hosts
-        .iter()
-        .any(|allowed| allowed == host)
-    {
+    if !m.node.allowed_hosts.iter().any(|allowed| allowed == host) {
         return error(StatusCode::FORBIDDEN, "Host not allowed").into_response();
     }
     if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
@@ -111,33 +113,33 @@ async fn guard(State(m): State<Arc<Manager>>, req: Request, next: Next) -> Respo
     response
 }
 async fn snapshot(
-    State(m): State<Arc<Manager>>,
-) -> Result<Json<crate::operations::Snapshot>, ApiError> {
+    State(m): State<Arc<Fleet>>,
+) -> Result<Json<crate::workstation::LocalSnapshot>, ApiError> {
     tokio::task::spawn_blocking(move || Json(m.snapshot()))
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "status task failed"))
 }
 fn submit(
-    m: Arc<Manager>,
+    m: Arc<Fleet>,
     id: String,
     action: &str,
 ) -> Result<(StatusCode, Json<crate::operations::Operation>), ApiError> {
-    if id != m.config.environment.id {
+    if m.environment(&id).is_none() {
         return Err(error(
             StatusCode::NOT_FOUND,
             "unknown configured environment",
         ));
     }
-    m.submit(action)
+    m.submit_environment(&id, action, None)
         .map(|op| (StatusCode::ACCEPTED, Json(op)))
         .map_err(|e| error(StatusCode::CONFLICT, e))
 }
 async fn start(
-    State(m): State<Arc<Manager>>,
+    State(m): State<Arc<Fleet>>,
     Path(id): Path<String>,
     Json(input): Json<Start>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if id != m.config.environment.id {
+    if m.environment(&id).is_none() {
         return Err(error(
             StatusCode::NOT_FOUND,
             "unknown configured environment",
@@ -153,7 +155,7 @@ async fn start(
             ));
         }
     };
-    m.submit_selection("start", selection)
+    m.submit_environment(&id, "start", selection)
         .map(|op| (StatusCode::ACCEPTED, Json(op)))
         .map_err(|e| {
             error(
@@ -167,14 +169,44 @@ async fn start(
         })
 }
 async fn stop(
-    State(m): State<Arc<Manager>>,
+    State(m): State<Arc<Fleet>>,
     Path(id): Path<String>,
     Json(_): Json<Empty>,
 ) -> Result<impl IntoResponse, ApiError> {
     submit(m, id, "stop")
 }
+fn control_result(
+    result: Result<crate::operations::Operation, String>,
+) -> Result<(StatusCode, Json<crate::operations::Operation>), ApiError> {
+    result
+        .map(|op| (StatusCode::ACCEPTED, Json(op)))
+        .map_err(|e| {
+            let code = if e.starts_with("unknown configured") {
+                StatusCode::NOT_FOUND
+            } else if e.ends_with("busy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            error(code, e)
+        })
+}
+async fn project(
+    State(m): State<Arc<Fleet>>,
+    Path((id, action)): Path<(String, String)>,
+    Json(_): Json<Empty>,
+) -> Result<impl IntoResponse, ApiError> {
+    control_result(m.submit(&id, None, &action))
+}
+async fn service(
+    State(m): State<Arc<Fleet>>,
+    Path((id, service, action)): Path<(String, String, String)>,
+    Json(_): Json<Empty>,
+) -> Result<impl IntoResponse, ApiError> {
+    control_result(m.submit(&id, Some(&service), &action))
+}
 async fn operation(
-    State(m): State<Arc<Manager>>,
+    State(m): State<Arc<Fleet>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     m.operation(&id).map(Json).ok_or_else(|| {

@@ -1,11 +1,11 @@
 # localbyte
 
 Linux workstation daemon with an embedded TypeScript/Preact UI and an
-in-container Rust supervisor. **Slice 3:** select preinstalled llama.cpp versions
-and local GGUF models, start/switch with owned-process + HTTP readiness, and
-stop the server without stopping the container. Not the full multi-node application.
+in-container Rust supervisor. **Slice 4:** manage multiple configured Compose
+projects/environments, start/stop containers separately from inference, and select
+preinstalled llama.cpp versions and local GGUF models. Not the full multi-node application.
 See [roadmap](docs/03.roadmap.md), [Slice 2 evidence](docs/05.slice2-validation.md),
-and [Slice 3 validation/limits](docs/08.slice3-validation.md).
+[Slice 3 limits](docs/08.slice3-validation.md), and [Slice 4 validation](docs/09.slice4-validation.md).
 
 ## Run the local model dashboard
 
@@ -29,18 +29,30 @@ cp config.example.toml ~/.config/localbyte/config.toml
 # Open http://127.0.0.1:9140
 ```
 
-[Example configuration](config.example.toml) has one environment, a default
-`version` ID and default relative `model` path, and named `[[environment.versions]]`
-entries. Each entry supplies its own executable, cwd, complete literal argv and
-environment; nothing is merged. Add only genuinely preinstalled versions.
+[Example configuration](config.example.toml) uses `[[projects]]` and
+`[[environments]]`. Each environment references a project ID and service, has a
+default `version` ID and relative `model` path, and named
+`[[environments.versions]]` entries. Repeat project/environment tables for real
+configured deployments; all versions in one environment share **one container**
+and model directory. Each version supplies its own executable, cwd, complete
+literal argv and environment; nothing is merged. Add only preinstalled versions.
+IDs must be unique, project references valid, one environment per project/service,
+and published health ports distinct. Project names and canonical Compose files
+cannot be registered twice. Each project must have at least one environment.
 Models are recursively inventoried from the shared host directory (lowercase
 `.gguf`, nonempty regular files). Standard `name-00001-of-00002.gguf` groups
 appear once; incomplete/malformed/ambiguous groups are omitted.
 
-**Slice 2 migration:** move executable/working_directory/args/env from
-`[environment]` into a version entry with `id` matching `environment.version`.
-Keep health/timeouts under `[environment]`. Old flat launch keys are rejected;
-see the migrated example. No external Compose or launch-script change is needed. Configuration is local-only, rejects
+**Slice 3 → 4 migration:** the old single `[environment]` schema is still accepted
+and expands to one project whose ID is its `project_name`. To migrate explicitly,
+move `compose_file`/`project_name` into `[[projects]]` with a chosen `id`, change
+`[environment]` to `[[environments]]`, add `project = "chosen-id"`, and rename
+`[[environment.versions]]` to `[[environments.versions]]`. All other environment
+settings stay put. Do not mix the two schemas. The example uses the new schema.
+
+**Slice 2 migration:** flat executable/working_directory/args/env must first move
+into a named version entry; old flat launch keys remain rejected.
+No external Compose or launch-script change is needed. Configuration is local-only, rejects
 unknown keys, and requires restart after edits. Model traversal/symlink aliases
 are refused and the host model root must match the container bind mount.
 `startup_timeout_secs` defaults to 300 (1–3600); stop defaults to 15 (0–30).
@@ -49,14 +61,35 @@ are rejected. Arguments, environment and cwd are passed directly to the runner
 (no shell); the runner clears inherited environment. The daemon adds a reserved
 `LOCALBYTE_LAUNCH_ID` environment nonce to attribute uncertain start replies.
 
-Start verifies Compose project/service/file/directory labels and exactly one
-existing container, then starts that service if stopped using
-`up -d --no-recreate --no-build --no-deps`. Missing projects/containers are refused,
-not created. This conservative Slice 2 policy avoids duplicate projects and
-collateral dependency starts. Stop only sends a runner-owned process-group stop;
-it never calls Compose stop/down. Unmanaged llama processes, container port
-listeners, and **any host GPU compute process** block launch. Unavailable safety
-observations also block launch; no unmanaged processes are adopted or killed.
+Server Start verifies exact Compose project/service/file/directory labels and
+one existing container, then starts its service if stopped using
+`up -d --no-recreate --no-build --no-deps`. Server Stop only stops the owned
+process group and leaves the container running. Unmanaged llama processes,
+container port listeners, and **any host GPU compute process** block inference
+launch. Unavailable safety observations also block launch; no unmanaged process
+is adopted or signalled by server controls.
+
+Project/service Start starts containers only, **never inference**. Service Start
+uses the same preservation/no-dependency flags; Project Start uses
+`up -d --no-recreate --no-build` for the whole configured Compose project.
+Project/service Stop first confirms owned servers stopped, then uses **Compose
+`stop`, never `down`**. Failed owned cleanup aborts the Compose stop; already
+stopped siblings are not restored. Stop may initialize an idle runner through its
+singleton/ownership checks to confirm cleanup after a container restart. Stale
+sockets are replaced only by the runner after it acquires its fixed locks; an
+uncertainty marker still refuses initialization.
+
+A project operation affects every service in its Compose file, including those
+without environment controls. Individual service APIs allow only services with
+configured environments. Required managed containers must already exist and
+match labels; absent/unverified deployments are refused. Project Start can
+create other services declared in the file; any changed container set is reported
+as an identity change, never silently accepted or rolled back. Required external
+networks/volumes are not provisioned by localbyte; raw Compose diagnostics are
+returned. Review the entire external Compose file before exposing project controls.
+Container IDs are checked before/after actions; unexpected recreation fails the
+operation, clears stale readiness through fresh observation, and never replays
+inference. External concurrent Docker/Compose controllers remain unsupported.
 
 Runner install is content-addressed under `/tmp/localbyte/`, using a stable
 `/tmp/localbyte/state` socket directory and the fixed singleton below. ELF
@@ -76,17 +109,29 @@ the readiness budget. See the evidence document for bounds and limitations.
 
 ## HTTP and LAN safety
 
-Local API (one configured environment ID, no editable launch input):
+Local API (configured IDs only, no editable launch input):
 
 ```text
 GET  /api/v1/local/snapshot
 POST /api/v1/local/environments/{id}/start   body: {"version":"configured-id","model":"inventory-id"}
 POST /api/v1/local/environments/{id}/stop    body: {}
+POST /api/v1/local/projects/{id}/start       body: {}
+POST /api/v1/local/projects/{id}/stop        body: {}
+POST /api/v1/local/projects/{id}/services/{service}/start  body: {}
+POST /api/v1/local/projects/{id}/services/{service}/stop   body: {}
 GET  /api/v1/local/operations/{id}
 ```
 
 Mutations return 202 + operation ID; overlapping operations return 409, unknown
-environments 404, invalid selections/JSON fields 422. Snapshot includes versions,
+environments/projects/services 404, invalid selections/JSON fields 422.
+All operations within one project conservatively conflict, including sibling
+environments/services; unrelated projects can progress concurrently. Acquisition
+is project-first then environment-ID order, nonwaiting, with no command queue.
+Snapshot has `projects` and `environments` arrays with explicit project/service
+identity and independent container/server state. Original top-level environment
+fields remain as a compatibility view of the first environment in ID order;
+new clients must use the arrays. Operation IDs are opaque and now target-qualified.
+Snapshot includes versions,
 model IDs/paths/shard lists, requested selection and confirmed-ready active
 selection. Model IDs are stable SHA-256 hashes of relative paths, not editable
 paths. `{}` remains supported for starting the configured defaults. Every Start,
@@ -105,9 +150,10 @@ to the internet. The existing llama inference endpoint has its own independent
 security/CORS settings, which localbyte does not change or proxy.
 
 The UI polls every two seconds and shows bounded diagnostics and operation
-errors. Last 64 operations are in-memory and IDs are daemon-lifetime only: no
-durable deduplication/replay, project controls, discovery,
-peer routing, metrics, packaging, or desired-state reconciliation in this slice.
+errors. Operation histories are bounded in-memory and IDs are daemon-lifetime only: no
+durable deduplication/replay, discovery, peer routing, metrics, packaging, or
+desired-state reconciliation in this slice. Environment records are bounded to 64
+per environment; project/service records share a separate 64-entry history.
 Never blindly retry a mutation after a lost reply; reconcile via status.
 
 ## Frontend development and verification

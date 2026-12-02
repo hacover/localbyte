@@ -60,7 +60,7 @@ fn daemon_with_fake_cli_starts_existing_service_installs_reconnects_and_stops_on
     let listen = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listen.local_addr().unwrap();
     drop(listen);
-    let mut config: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+    let mut config: Config = toml::from_str(include_str!("single.example.toml")).unwrap();
     config.node.listen = address;
     config.node.allowed_hosts = vec![address.to_string()];
     config.environment.compose_file = root.join("compose.yml").to_str().unwrap().into();
@@ -70,7 +70,7 @@ fn daemon_with_fake_cli_starts_existing_service_installs_reconnects_and_stops_on
     config.environment.inference_port = health_port;
     config.runner_binary = root.join("runner").to_str().unwrap().into();
     // Config types are deserialize-only; rewrite the example's known fixture fields.
-    let text = include_str!("../../../config.example.toml")
+    let text = include_str!("single.example.toml")
         .replace("127.0.0.1:9140", &address.to_string())
         .replace("\"localhost:9140\"", &format!("\"{address}\""))
         .replace(
@@ -154,12 +154,23 @@ set -eu
 cd '{}'
 printf '%s\n' "$*" >> calls
 case "$1" in
-ps) printf 'existing-id\n';;
+ps) if [ -e missing-container ]; then exit 0; elif [ -e replaced ]; then printf 'replacement-id\n'; else printf 'existing-id\n'; fi;;
 inspect) if [ -e container-running ]; then /bin/cat running-inspect; else /bin/cat stopped-inspect; fi;;
 image) printf 'amd64\n';;
 compose)
  shift
- if [ "$1" = version ]; then printf '5.3.1\n'; else : > container-running; fi;;
+ if [ "$1" = version ]; then printf '5.3.1\n'; else
+  case " $* " in
+   *' stop '*)
+    if [ -e fail-stop ]; then printf 'simulated Compose stop failure\n' >&2; exit 1; fi
+    /bin/rm -f container-running; : > dead-helper;;
+   *' up '*)
+    if [ -e missing-network ]; then printf 'network ollama_net declared as external, but could not be found\n' >&2; exit 1; fi
+    : > container-running
+    if [ -e recreate ]; then /bin/cp replacement-inspect running-inspect; : > replaced; fi;;
+   *) exit 95;;
+  esac
+ fi;;
 cp) : > installed;;
 exec)
  shift
@@ -177,7 +188,8 @@ exec)
  ps) printf 'bash\n';;
  cat) printf 'header\n';;
  /tmp/localbyte/runner-*)
-  if [ "$mode" = -d ]; then : > socket; exit 0; fi
+  if [ "$mode" = -d ]; then /bin/rm -f dead-helper; : > socket; exit 0; fi
+  if [ -e dead-helper ]; then printf 'stale socket: connection refused\n' >&2; exit 1; fi
   read -r request
   case "$request" in
    *'"op":"start"'*) : > child-running; : > ever-started; /bin/cat running-response;;
@@ -268,6 +280,112 @@ esac
         !calls
             .lines()
             .any(|l| l.starts_with("stop ") || l.contains(" down") || l.contains(" restart"))
+    );
+    // Exercise actual project/service HTTP routes and real CLI adapter, still fully isolated.
+    let control = |target: &str, action: &str, expected: &str| {
+        let response = client
+            .post(format!("{base}/projects/llama-cpp{target}/{action}"))
+            .header("X-Localbyte-Request", "1")
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 202);
+        let op: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        let id = op["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = client
+                .get(format!("{base}/operations/{id}"))
+                .send()
+                .unwrap();
+            let op: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            if op["state"] != "running" {
+                assert_eq!(op["state"], expected, "{op}");
+                return op;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::fs::write(root.join("fail-stop"), "").unwrap();
+    let failed = control("/services/llama-svc-spark-env", "stop", "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("simulated Compose stop failure")
+    );
+    assert!(root.join("container-running").exists());
+    assert!(
+        !root.join("child-running").exists(),
+        "failed Compose stop never restores inference"
+    );
+    std::fs::remove_file(root.join("fail-stop")).unwrap();
+    for target in ["/services/llama-svc-spark-env", ""] {
+        control(target, "stop", "succeeded");
+        assert!(!root.join("container-running").exists());
+        // The same stopped inspect object/ID still exists: stop, never down/remove.
+        assert!(root.join("stopped-inspect").exists());
+        control(target, "start", "succeeded");
+        assert!(root.join("container-running").exists());
+        assert!(
+            !root.join("child-running").exists(),
+            "container start must not start inference"
+        );
+    }
+    control("", "stop", "succeeded");
+    std::fs::write(root.join("missing-network"), "").unwrap();
+    let failed = control("/services/llama-svc-spark-env", "start", "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("network ollama_net declared as external")
+    );
+    std::fs::remove_file(root.join("missing-network")).unwrap();
+    control("", "start", "succeeded"); // failure released every gate, without replay
+    let original = std::fs::read_to_string(root.join("running-inspect")).unwrap();
+    std::fs::write(
+        root.join("replacement-inspect"),
+        original.replace("existing-id", "replacement-id"),
+    )
+    .unwrap();
+    std::fs::write(root.join("recreate"), "").unwrap();
+    let failed = control("/services/llama-svc-spark-env", "start", "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("identity changed")
+    );
+    assert!(!root.join("child-running").exists());
+    std::fs::write(root.join("missing-container"), "").unwrap();
+    let failed = control("/services/llama-svc-spark-env", "start", "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("container missing")
+    );
+    let response = client.get(format!("{base}/snapshot")).send().unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(snapshot["environments"][0]["container"], "missing");
+    assert_eq!(
+        snapshot["environments"][0]["active"],
+        serde_json::Value::Null
+    );
+    let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.contains(" stop llama-svc-spark-env"))
+    );
+    assert!(calls.lines().any(|l| l.ends_with(" stop")));
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.contains(" down") || l.starts_with("rm "))
     );
     drop(daemon);
     stop.store(true, Ordering::SeqCst);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { request, actionPath, type Snapshot } from './api';
+import { request, actionPath, controlPath, type Snapshot, type Project } from './api';
+import { ContainerControls } from './controls';
 import { SelectionControls } from './selection';
 import { toChildArray, type VNode } from 'preact';
 test('switch posts selected IDs literally once, never executable or filesystem input', async () => {
@@ -48,6 +49,23 @@ test('mutation uses only configured ID, JSON and browser guard header', async ()
   };
   await assert.rejects(request(actionPath('a/b', 'start'), true, fetcher), /environment busy/);
   assert.equal(calls, 1, 'never retry uncertain mutations');
+});
+test('container controls identify project/service, encode IDs, disable conflicts and submit no launch input', async () => {
+  const project = { id: 'one', project_name: 'compose-one' } as Project;
+  for (const service of [undefined, 'service-a']) {
+    let path = '';
+    const tree = ContainerControls({ project, service, busy: true, onAction: value => { path = value; } });
+    const buttons = toChildArray(tree.props.children) as VNode<Record<string, unknown>>[];
+    assert.equal(buttons.length, 2);
+    assert.ok(buttons.every(b => b.props.disabled === true));
+    const label = toChildArray(buttons[0].props.children as never).join('');
+    assert.match(label, /project one/);
+    if (service) assert.match(label, /service-a/);
+    (buttons[1].props.onClick as () => void)();
+    assert.equal(path, controlPath('one', 'stop', service));
+    await request(path, true, async (_, init) => { assert.equal(init?.body, '{}'); return new Response('{}'); });
+  }
+  assert.equal(controlPath('a/b', 'start', 'c d'), '/api/v1/local/projects/a%2Fb/services/c%20d/start');
 });
 test('snapshot read returns status and disables cache', async () => {
   const data = await request('/snapshot', false, async (_, init) => {

@@ -31,6 +31,8 @@ pub struct Selection {
 pub struct Snapshot {
     pub node: String,
     pub environment: String,
+    pub project: String,
+    pub service: String,
     pub version: String,
     pub model: String,
     pub requested: Option<Selection>,
@@ -49,22 +51,40 @@ pub struct Manager {
     pub config: Config,
     backend: Arc<dyn Backend>,
     busy: AtomicBool,
+    pub(crate) project_gate: Arc<crate::workstation::ProjectGate>,
     next_id: AtomicU64,
     snapshot: Mutex<Snapshot>,
     operations: Mutex<VecDeque<Operation>>,
 }
-struct Gate(Arc<Manager>);
-impl Drop for Gate {
+pub(crate) struct EnvironmentGate(Arc<Manager>);
+struct Gate {
+    _environment: EnvironmentGate,
+    _project: crate::workstation::ProjectGuard,
+}
+impl Drop for EnvironmentGate {
     fn drop(&mut self) {
         self.0.busy.store(false, Ordering::Release);
     }
 }
 impl Manager {
     pub fn new(config: Config, backend: Arc<dyn Backend>) -> Arc<Self> {
+        Self::with_project(config, backend, crate::workstation::ProjectGate::new())
+    }
+    pub(crate) fn with_project(
+        config: Config,
+        backend: Arc<dyn Backend>,
+        project_gate: Arc<crate::workstation::ProjectGate>,
+    ) -> Arc<Self> {
         let e = &config.environment;
         let snapshot = Snapshot {
             node: config.node.name.clone(),
             environment: e.id.clone(),
+            project: if e.project.is_empty() {
+                e.project_name.clone()
+            } else {
+                e.project.clone()
+            },
+            service: e.service.clone(),
             version: e.version.clone(),
             model: e.model.clone(),
             requested: None,
@@ -83,16 +103,28 @@ impl Manager {
             config,
             backend,
             busy: AtomicBool::new(false),
+            project_gate,
             next_id: AtomicU64::new(1),
             snapshot: Mutex::new(snapshot),
             operations: Mutex::new(VecDeque::new()),
         })
     }
     fn acquire(self: &Arc<Self>) -> Result<Gate, String> {
+        let project = self
+            .project_gate
+            .acquire()
+            .map_err(|_| "environment busy".to_owned())?;
+        let environment = self.acquire_environment()?;
+        Ok(Gate {
+            _environment: environment,
+            _project: project,
+        })
+    }
+    pub(crate) fn acquire_environment(self: &Arc<Self>) -> Result<EnvironmentGate, String> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "environment busy".to_owned())?;
-        Ok(Gate(self.clone()))
+        Ok(EnvironmentGate(self.clone()))
     }
     pub fn submit(self: &Arc<Self>, action: &str) -> Result<Operation, String> {
         self.submit_selection(action, None)
@@ -119,7 +151,11 @@ impl Manager {
             None
         };
         let op = Operation {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
+            id: format!(
+                "{}-{}",
+                self.config.environment.id,
+                self.next_id.fetch_add(1, Ordering::Relaxed)
+            ),
             action: action.into(),
             state: "running".into(),
             error: None,
@@ -188,7 +224,9 @@ impl Manager {
             && let Err(error) = self.observe()
         {
             let mut s = self.snapshot.lock().unwrap();
-            s.server = "unknown".into();
+            if s.container != "missing" && s.container != "stopped" {
+                s.server = "unknown".into();
+            }
             s.error = Some(error);
             s.runner = None;
             s.active = None;
@@ -205,8 +243,35 @@ impl Manager {
                 s.inventory_error = Some(e);
             }
         }
-        s.busy = self.busy.load(Ordering::Acquire);
+        s.busy = self.busy.load(Ordering::Acquire) || self.project_gate.0.load(Ordering::Acquire);
         s
+    }
+    pub(crate) fn control_container(&self) -> Result<Container, String> {
+        self.backend.container(false)
+    }
+    pub(crate) fn compose_control(&self, service: Option<&str>, start: bool) -> Result<(), String> {
+        self.backend.compose_control(service, start)
+    }
+    pub(crate) fn stop_for_container(&self) -> Result<(), String> {
+        let c = self.backend.container(false)?;
+        if !c.running {
+            self.record("stopped", "stopped", None);
+            return Ok(());
+        }
+        // Initializing an idle helper is safe only through its existing singleton/ownership checks.
+        self.backend.connect(&c, true)?;
+        self.stop_confirmed(&c)
+    }
+    pub(crate) fn refresh_control(&self, error: Option<&String>) {
+        if let Err(observation) = self.observe() {
+            let mut s = self.snapshot.lock().unwrap();
+            s.active = None;
+            s.runner = None;
+            s.error = Some(observation);
+        }
+        if let Some(error) = error {
+            self.snapshot.lock().unwrap().error = Some(error.clone());
+        }
     }
     fn record(&self, container: &str, server: &str, runner: Option<Status>) {
         let mut s = self.snapshot.lock().unwrap();
@@ -255,10 +320,13 @@ impl Manager {
         Ok(after.state == "running" && after.pid == s.pid && after.generation == s.generation)
     }
     fn observe(&self) -> Result<(), String> {
-        let c = self
-            .backend
-            .container(false)
-            .inspect_err(|_| self.record("unknown", "unknown", None))?;
+        let c = self.backend.container(false).inspect_err(|error| {
+            if error.starts_with("container missing") {
+                self.record("missing", "stopped", None);
+            } else {
+                self.record("error", "unknown", None);
+            }
+        })?;
         if !c.running {
             self.record("stopped", "stopped", None);
             return Ok(());
