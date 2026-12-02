@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -12,6 +13,7 @@ use std::{
 // Marker removal failures must not be reported as a successful stop or permit replacement.
 #[test]
 fn cleanup_error_blocks_replacement() {
+    let _gate = common::serialize();
     let bin = std::env::var_os("RUNNER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_localbyte-runner")));
@@ -52,9 +54,9 @@ fn cleanup_error_blocks_replacement() {
         daemon.wait().unwrap();
         panic!("start failed: {started}");
     }
-    let marker = dir.path().join("ownership.uncertain");
-    fs::remove_file(&marker).unwrap();
-    fs::create_dir(&marker).unwrap();
+    let marker = std::path::Path::new(common::MARKER);
+    fs::remove_file(marker).unwrap();
+    fs::create_dir(marker).unwrap();
     let stopped = request(json!({"protocol":1,"op":"stop","timeout_ms":100}));
     let replacement = request(launch);
     fs::remove_dir(marker).unwrap();

@@ -1,3 +1,4 @@
+mod common;
 use localbyte_protocol::{MAX_DIAGNOSTICS, Response};
 use serde_json::{Value, json};
 use std::{
@@ -14,9 +15,11 @@ struct Runner {
     child: Child,
     dir: tempfile::TempDir,
     bin: PathBuf,
+    _gate: fs::File,
 }
 impl Runner {
     fn new() -> Self {
+        let gate = common::serialize();
         let bin = std::env::var_os("RUNNER_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_localbyte-runner")));
@@ -34,7 +37,12 @@ impl Runner {
             .arg(dir.path())
             .spawn()
             .unwrap();
-        let mut runner = Self { child, dir, bin };
+        let mut runner = Self {
+            child,
+            dir,
+            bin,
+            _gate: gate,
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
         while !runner.dir.path().join("runner.sock").exists() {
             assert!(runner.child.try_wait().unwrap().is_none(), "daemon exited");
@@ -104,6 +112,74 @@ impl Drop for Runner {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn container_singleton_across_state_directories_and_restart() {
+    let mut r = Runner::new();
+    let other = tempfile::Builder::new()
+        .prefix("alternate-")
+        .tempdir_in(r.dir.path().parent().unwrap())
+        .unwrap();
+    fs::set_permissions(other.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.start("exec /bin/sleep 30").ok);
+    let pid = r.status().pid;
+    for directory in [r.dir.path(), other.path()] {
+        let blocked = Command::new(&r.bin)
+            .arg("daemon")
+            .arg(directory)
+            .output()
+            .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("container lock held"));
+        assert_eq!(r.status().pid, pid);
+    }
+    assert!(!other.path().join("runner.sock").exists());
+    assert!(
+        r.request(json!({"protocol":1,"op":"shutdown","timeout_ms":1000}))
+            .ok
+    );
+    assert!(r.child.wait().unwrap().success());
+    // Same-directory restart, then a different directory after lock release.
+    let original = std::mem::replace(&mut r.dir, other);
+    for directory in [original.path(), r.dir.path()] {
+        r.child = Command::new(&r.bin)
+            .arg("daemon")
+            .arg(directory)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !directory.join("runner.sock").exists() {
+            assert!(r.child.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut client = Command::new(&r.bin)
+            .arg("client")
+            .arg(directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            client.stdin.take().unwrap(),
+            "{}",
+            json!({"protocol":1,"op":"shutdown","timeout_ms":0})
+        )
+        .unwrap();
+        assert!(client.wait_with_output().unwrap().status.success());
+        assert!(r.child.wait().unwrap().success());
+    }
+    // Changing state directory also cannot bypass crash uncertainty after exit.
+    fs::write(common::MARKER, "simulated uncertain ownership").unwrap();
+    let blocked = Command::new(&r.bin)
+        .arg("daemon")
+        .arg(original.path())
+        .output()
+        .unwrap();
+    fs::remove_file(common::MARKER).unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("manual recovery"));
 }
 
 #[test]
@@ -210,7 +286,7 @@ fn daemon_sigterm_cleans_owned_workload() {
     assert!(r.child.wait().unwrap().success());
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     assert!(!r.dir.path().join("runner.sock").exists());
-    assert!(!r.dir.path().join("ownership.uncertain").exists());
+    assert!(!std::path::Path::new(common::MARKER).exists());
 }
 
 #[test]
@@ -258,12 +334,13 @@ fn wire_bounds_timeout_busy_and_uncertain_ownership() {
     );
     r.child.wait().unwrap();
     // Simulate crash residue WITHOUT orphaning a real workload.
-    fs::write(r.dir.path().join("ownership.uncertain"), "simulated crash").unwrap();
+    fs::write(common::MARKER, "simulated crash").unwrap();
     let blocked = Command::new(&r.bin)
         .arg("daemon")
         .arg(r.dir.path())
         .output()
         .unwrap();
     assert!(!blocked.status.success());
+    fs::remove_file(common::MARKER).unwrap();
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("manual recovery"));
 }

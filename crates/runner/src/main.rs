@@ -2,7 +2,7 @@
 use localbyte_protocol::*;
 use std::{
     collections::VecDeque,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
@@ -315,7 +315,53 @@ fn serve(mut stream: UnixStream, state: &Mutex<Supervisor>, quit: &AtomicBool) {
         let _ = stream.write_all(&bytes);
     }
 }
+// Fixed across all callers and independent of their socket/state directory.
+// Supported containers have private /tmp; sharing it deliberately causes a
+// conservative conflict, not a second runner. Never unlink the lock inode.
+const RUNTIME_DIR: &str = "/tmp/localbyte-runner";
+fn container_guard() -> Result<File> {
+    use std::os::unix::fs::DirBuilderExt;
+    let runtime = Path::new(RUNTIME_DIR);
+    match fs::DirBuilder::new().mode(0o700).create(runtime) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(format!("create fixed runtime directory: {e}")),
+    }
+    let meta = fs::symlink_metadata(runtime).map_err(err)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err("fixed runtime directory must be owned by current uid and mode 0700".into());
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(runtime.join("runner.lock"))
+        .map_err(err)?;
+    let meta = lock.metadata().map_err(err)?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return Err("invalid fixed runtime lock file".into());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("runner already active (container lock held)".into());
+    }
+    Ok(lock)
+}
 fn daemon(dir: &Path) -> Result<()> {
+    // Held until all shutdown cleanup completes; automatic release on exit.
+    let _container_guard = container_guard()?;
+    let marker = Path::new(RUNTIME_DIR).join("ownership.uncertain");
+    if marker.try_exists().map_err(err)?
+        || dir.join("ownership.uncertain").try_exists().map_err(err)?
+    {
+        return Err("uncertain ownership from previous runner; manual recovery required".into());
+    }
     fs::create_dir_all(dir).map_err(err)?;
     let meta = fs::symlink_metadata(dir).map_err(err)?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -332,10 +378,6 @@ fn daemon(dir: &Path) -> Result<()> {
         .map_err(err)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err("runner already active (lock held)".into());
-    }
-    let marker = dir.join("ownership.uncertain");
-    if marker.exists() {
-        return Err("uncertain ownership from previous runner; manual recovery required".into());
     }
     let socket = dir.join("runner.sock");
     match fs::symlink_metadata(&socket) {

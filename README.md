@@ -18,12 +18,16 @@ scripts/test-container.sh llama-cont-spark-env
 ```
 
 The container test script refuses an existing `/tmp/localbyte-prototype`, copies
-static binaries there, runs four tests, inspects processes before/after, and
-removes only its own files on success. On failure it leaves artifacts for
+static binaries there, runs five tests, inspects processes before/after, and
+removes its copied binaries and temporary state directories on success. The
+persistent runtime lock directory and test-serialization lock are retained. On failure it leaves artifacts for
 inspection. It never starts/stops/recreates the container, invokes Compose, or
 launches llama.cpp. Requires writable executable `/tmp`, `/proc`, `/bin/sh`,
 `/bin/sleep`, `ps`, and matching container exec user on every invocation. No
 Python, Rust installation, Docker socket, or network port is needed inside.
+Tests exercise the real production singleton and serialize via a separate test
+`flock` (including across test binaries); they cannot run alongside a real runner
+in the same `/tmp`. No production lock override or alternate test namespace exists.
 See [actual validation results](docs/04.runner-prototype.md).
 
 ## Local smoke test (no Docker, no GPU)
@@ -41,7 +45,8 @@ printf '%s\n' '{"protocol":1,"op":"status"}' | "$R" client "$D"
 printf '%s\n' '{"protocol":1,"op":"stop","timeout_ms":1000}' | "$R" client "$D"
 printf '%s\n' '{"protocol":1,"op":"shutdown","timeout_ms":1000}' | "$R" client "$D"
 wait "$RUNNER_PID"
-# Lock inode is deliberately retained across daemon restarts.
+# Only remove this private state lock after confirmed daemon exit.
+# Leave /tmp/localbyte-runner/runner.lock untouched.
 rm "$D/runner.lock"
 rmdir "$D"
 ```
@@ -57,8 +62,9 @@ printf '%s\n' '{"protocol":1,"op":"status"}' |
 ```
 
 Do not use `-t`. A client disconnect/restart does not stop or restart its child.
-Stopping the runner's child leaves the container running. Use the same state
-path for every client/daemon; a lock cannot prevent users choosing another path.
+Stopping the runner's child leaves the container running. Clients must use the
+active daemon's state path. A second daemon is rejected even with a different
+state path; after clean shutdown, either the same or a new state path can be used.
 
 ## Protocol v1
 
@@ -106,19 +112,38 @@ an uncertain outcome, query status instead of blindly resending start.
   preventing numeric PID/PGID reuse from targeting an unrelated group. Only then
   is the child reaped. Natural leader exit also triggers remaining-group cleanup.
   `/proc` access/kill/cleanup errors are surfaced and do not authorize replacement.
-- A persistent `ownership.uncertain` marker is created and synced **before**
+- A persistent `/tmp/localbyte-runner/ownership.uncertain` marker is created and synced **before**
   spawn and removed only after confirmed cleanup (or known spawn failure).
-  Another daemon refuses to start if a crashed runner left this marker. This
+  Another daemon refuses to start if a crashed runner left this marker, even
+  when it is given a different state directory. Legacy state-local markers are
+  also refused when the supplied state path contains one. This
   deliberately trades availability for safety: it never adopts or signals a
   process from a stale PID file. SIGTERM/SIGINT of the daemon attempt bounded
   cleanup; SIGKILL cannot. Reconnecting clients are supported, runner crash
   recovery/adoption is not.
-- Use exactly one private state directory per container. A persistent `flock`
-  lock inode protects socket replacement; do not delete the lock or directory
-  while a daemon is alive. Existing non-socket paths and symlink state-directory
-  endpoints are refused. Ancestors must also be trusted. Socket mode is 0600;
-  its directory must be 0700. This is a same-user control interface permitting
-  arbitrary executable launch, **not an authorization/sandbox boundary**.
+- The container singleton is a nonblocking exclusive `flock` on the **fixed**
+  `/tmp/localbyte-runner/runner.lock`, independent of caller-selected state paths.
+  The runtime directory is created 0700 and must be owned by the exec user; its
+  regular, single-link lock file is 0600 (symlinks are refused). All daemon modes
+  acquire it before touching sockets and hold it through cleanup. A per-state
+  lock additionally protects socket replacement. Kernel exit releases locks;
+  lock inodes are deliberately retained. Never delete, rotate, remount, or
+  replace runtime/lock paths while a daemon or uncertain workload may remain.
+- **Supported scope:** one container with a stable, private writable `/tmp`, all
+  runner execs using the same filesystem view and uid. All current runner
+  invocations, including alternate state directories, share the fixed lock and
+  uncertainty marker. Containers sharing `/tmp` conservatively conflict, even
+  with separate network namespaces; host networking alone does not affect it.
+  Private remounts/chroots, changed runtime mounts, or multiple filesystem views
+  are unsupported. Precreate the runtime directory/lock with correct ownership
+  if needed for non-root images. Stop/verify older runner versions before upgrade:
+  old binaries do not participate in this fixed lock. This is cooperative process
+  coordination, not protection against arbitrary malicious same-user processes
+  or root, which can unlink locks or change namespaces.
+- Existing non-socket paths and symlink state-directory endpoints are refused.
+  Ancestors must also be trusted. Socket mode is 0600; its directory must be 0700.
+  This is a same-user control interface permitting arbitrary executable launch,
+  **not an authorization/sandbox boundary**.
 - Cooperative non-daemonizing workloads only: descendants that deliberately
   escape their process group are not contained. This is not a cgroup supervisor.
   Orphan descendant zombies rely on container init reaping; only the direct
