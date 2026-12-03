@@ -1,18 +1,29 @@
 # localbyte
 
 Linux workstation daemon with an embedded TypeScript/Preact UI and an
-in-container Rust supervisor. **Slice 6:** discover peers on the same subnet
+in-container Rust supervisor. **Slices 6–7:** discover peers on the same subnet
 via opt-in mDNS, aggregate local and peer snapshots with whole-workstation
 CPU/RAM (`sysinfo`) and NVIDIA per-GPU (`nvml-wrapper`, keyed by UUID) metrics
 over SSE, deduplicate commands with durable operation records, route commands one
 hop to owning nodes, and manage multiple configured Compose
-projects/environments, versions, and local GGUF models. User-systemd packaging
-remains Slice 7. See [roadmap](docs/03.roadmap.md),
+projects/environments, versions, and local GGUF models. Native Linux x86_64
+packaging, explicit user-systemd installation and bounded SIGINT/SIGTERM shutdown
+are available; live service/reboot acceptance remains pending. See [roadmap](docs/03.roadmap.md),
 [Slice 2 evidence](docs/05.slice2-validation.md),
 [Slice 3 limits](docs/08.slice3-validation.md),
 [Slice 4 validation](docs/09.slice4-validation.md),
 [Slice 5 validation](docs/10.slice5-validation.md), and
-[Slice 6 validation](docs/11.slice6-validation.md).
+[Slice 6 validation](docs/11.slice6-validation.md), and
+[installation/recovery guide](docs/13.restart-safe-daily-use.md).
+
+## Install for daily use
+
+See the [Slice 7 guide](docs/13.restart-safe-daily-use.md) for a native Linux x86_64
+package with embedded UI and static x86_64 musl runner, non-destructive per-user
+installer/uninstaller, explicit start/enable commands, prerequisites and acceptance
+limits. Installation never enables/starts the service or replaces active config/state.
+Daemon SIGINT/SIGTERM leaves inference running; no workload restoration occurs
+on login/reboot. ARM64 deployment remains unvalidated and is not packaged.
 
 ## Run the local model dashboard
 
@@ -226,7 +237,9 @@ events or reconnect, falls back to 10-second polling only while SSE is
 disconnected, displays per-node CPU/RAM/GPU cards with explicit `Unavailable` /
 `Unsupported` labels (never zero) and `STALE` badges when disconnected or stale,
 offers manual `Check outcome` reconciliation via `/requests/{request_id}` on
-uncertain errors, and never retries mutations. Systemd packaging remains Slice 7.
+uncertain errors, and never retries mutations. SIGINT/SIGTERM explicitly close SSE
+and attempt mDNS goodbye with bounded drain/cleanup; crashed nodes can still leave
+cached discovery conflicts until expiry. See the installation/recovery guide.
 
 ## Frontend development and verification
 
@@ -400,7 +413,9 @@ an uncertain outcome, query status instead of blindly resending start.
   resolve any surviving workload yourself, then remove the marker **only when
   safety is verified**. Do not remove it just to retry and never use broad
   `pkill`. A marker cleanup error similarly blocks starts until repaired.
-- Architecture deployment beyond tested x86_64, read-only/noexec containers,
-  daemon crash durability against power loss, operation UUIDs, packaging and
-  privilege hardening remain future work for the standalone runner; see the
-  daemon sections above for implemented Slice 2 orchestration.
+- Architecture deployment beyond tested x86_64 and read-only/noexec containers
+  remain unsupported/unvalidated. Power-loss/live reboot acceptance and further
+  privilege hardening remain pending. The daemon supplies durable operation UUIDs
+  and x86_64 packaging; the standalone runner protocol itself does not deduplicate
+  commands. Host daemon shutdown leaves the runner alone; **runner** shutdown
+  still attempts owned workload cleanup.

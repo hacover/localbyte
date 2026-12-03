@@ -131,8 +131,22 @@ struct Inner {
     tombstones: Vec<DedupTombstone>,
 }
 
+// Explicit unlock matters in a multithreaded process: a concurrent fork can
+// temporarily inherit even a CLOEXEC descriptor until exec. Closing only our
+// copy would leave the flock held by that unrelated child.
+struct DaemonLock(File);
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the open descriptor and exclusive flock.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 pub struct StateStore {
-    _lock_file: File,
+    _lock_file: DaemonLock,
     dir: PathBuf,
     ops_dir: PathBuf,
     tombstones_path: PathBuf,
@@ -431,7 +445,7 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to set permissions on {}: {e}", dir.display()))
 }
 
-fn acquire_daemon_lock(lock_path: &Path) -> Result<File, String> {
+fn acquire_daemon_lock(lock_path: &Path) -> Result<DaemonLock, String> {
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -453,7 +467,7 @@ fn acquire_daemon_lock(lock_path: &Path) -> Result<File, String> {
             _ => Err(format!("failed to lock {}: {err}", lock_path.display())),
         };
     }
-    Ok(lock_file)
+    Ok(DaemonLock(lock_file))
 }
 
 fn read_no_follow(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -602,6 +616,37 @@ mod tests {
             updated_at: created_at,
             boot_id: store.boot_id().into(),
             launch_nonce: None,
+        }
+    }
+
+    #[test]
+    fn release_is_not_delayed_by_a_concurrent_fork_before_exec() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path()).unwrap();
+        let mut pipe = [0; 2];
+        // SAFETY: child uses only async-signal-safe libc calls after fork; the
+        // pipe holds it before exec to reproduce the descriptor inheritance race.
+        unsafe {
+            assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::close(pipe[1]);
+                let mut byte = 0u8;
+                libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+            libc::close(pipe[0]);
+            drop(store);
+            let reopened = StateStore::open(dir.path());
+            libc::write(pipe[1], b"x".as_ptr().cast(), 1);
+            libc::close(pipe[1]);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(
+                reopened.is_ok(),
+                "forked child must not retain released daemon lock"
+            );
         }
     }
 

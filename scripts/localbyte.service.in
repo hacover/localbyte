@@ -1,0 +1,18 @@
+[Unit]
+Description=localbyte trusted-LAN workstation dashboard
+
+[Service]
+Type=simple
+ExecStart="%h/.local/share/localbyte/releases/@RELEASE@/localbyte" --config "%h/.config/localbyte/config.toml"
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGTERM
+KillMode=control-group
+# Workloads and runners live in Docker containers, not this service cgroup.
+# No ExecStartPost/ExecStop, Compose actions, or inference restoration.
+
+[Install]
+WantedBy=default.target

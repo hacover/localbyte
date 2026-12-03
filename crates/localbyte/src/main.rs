@@ -9,8 +9,21 @@ use localbyte::{
 };
 use std::{path::PathBuf, sync::Arc};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Blocking Docker/FFI calls cannot always be cancelled. Never let runtime teardown
+    // wait forever; interrupted durable operations are observed, not replayed next boot.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Install both handlers before startup so systemd SIGTERM is handled too.
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut args = std::env::args().skip(1);
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => PathBuf::from(path),
@@ -46,8 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fleet.node.name.clone(),
         events.clone(),
     );
-    let _probe_task = peers.spawn_probe_loop();
-    let _metrics_sampler = MetricsSampler::spawn(
+    let probe_task = peers.spawn_probe_loop();
+    let metrics_sampler = MetricsSampler::spawn(
         fleet.metrics_store(),
         events.clone(),
         fleet.node_id().to_owned(),
@@ -55,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(SysinfoCollector::new()),
         Box::new(NvmlCollector::new()),
     );
-    let _mdns = if !fleet.node.discovery_interfaces.is_empty() {
+    let mdns = if !fleet.node.discovery_interfaces.is_empty() {
         Some(peers::start_mdns(
             peers.clone(),
             &fleet.node.discovery_interfaces,
@@ -68,17 +81,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let coordinator = Arc::new(Coordinator {
         fleet,
         peers,
-        events,
+        events: events.clone(),
         listen_port,
     });
     eprintln!(
         "localbyte listening on {listen} (node_id={}); trusted LAN only, no authentication",
         coordinator.fleet.node_id()
     );
-    axum::serve(listener, api::coordinator_router(coordinator))
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, api::coordinator_router(coordinator))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+            let _ = stop_rx.await;
+        });
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => { result?; }
+        _ = async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } } => {
+            eprintln!("localbyte shutting down; inference is left running");
+            events.close();
+            probe_task.abort();
+            let _ = stop_tx.send(());
+            // SSE is closed explicitly. Slow HTTP clients still cannot hold exit open.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut server).await;
+        }
+    }
+    probe_task.abort();
+    // Goodbye/FFI cleanup is best effort with an outer deadline, not a workload stop.
+    let cleanup = tokio::task::spawn_blocking(move || {
+        drop(mdns);
+        drop(metrics_sampler);
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), cleanup).await;
     Ok(())
 }

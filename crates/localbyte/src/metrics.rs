@@ -244,9 +244,18 @@ impl HostCollector for SysinfoCollector {
 }
 
 /// NVIDIA GPU metrics collector backed by NVML.
-#[derive(Default)]
 pub struct NvmlCollector {
     nvml: Option<Nvml>,
+    initialize: fn() -> Result<Nvml, NvmlError>,
+}
+
+impl Default for NvmlCollector {
+    fn default() -> Self {
+        Self {
+            nvml: None,
+            initialize: Nvml::init,
+        }
+    }
 }
 
 impl NvmlCollector {
@@ -257,7 +266,7 @@ impl NvmlCollector {
 
     fn ensure_nvml(&mut self) -> Result<&Nvml, GpuSectionMetrics> {
         if self.nvml.is_none() {
-            match Nvml::init() {
+            match (self.initialize)() {
                 Ok(nvml) => self.nvml = Some(nvml),
                 Err(err) => {
                     let status = classify_nvml_init_error(&err);
@@ -502,7 +511,7 @@ pub fn collect_once(host: &mut dyn HostCollector, gpu: &mut dyn GpuCollector) ->
     }
 }
 
-/// Background OS-thread metrics sampler with clean shutdown on drop.
+/// Background OS-thread metrics sampler with bounded best-effort shutdown on drop.
 pub struct MetricsSampler {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -542,7 +551,15 @@ impl Drop for MetricsSampler {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            // NVML is foreign code and may stall. Detach after a bounded wait;
+            // the daemon's process exit terminates the collector, never inference.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -631,6 +648,24 @@ mod tests {
     }
 
     #[test]
+    fn stalled_collector_cannot_hold_shutdown_open() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        let sampler = MetricsSampler {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: Some(thread::spawn(move || {
+                let _ = wait.recv();
+                let _ = done.send(());
+            })),
+        };
+        let began = Instant::now();
+        drop(sampler);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
     fn default_metrics_are_unavailable_not_zero() {
         let metrics = HostMetrics::default();
         assert_eq!(metrics.status, MetricAvailability::Unavailable);
@@ -685,7 +720,11 @@ mod tests {
 
     #[test]
     fn missing_nvml_reports_unsupported_while_host_metrics_stay_available() {
-        let mut gpu = NvmlCollector::new();
+        let missing_gpu = || NvmlCollector {
+            nvml: None,
+            initialize: || Err(NvmlError::LibraryNotFound),
+        };
+        let mut gpu = missing_gpu();
         let gpu_section = gpu.collect();
         assert_eq!(gpu_section.status, MetricAvailability::Unsupported);
         assert!(gpu_section.devices.is_empty());
@@ -705,7 +744,7 @@ mod tests {
                 error: None,
             },
         };
-        let mut gpu = NvmlCollector::new();
+        let mut gpu = missing_gpu();
         let snapshot = collect_once(&mut host, &mut gpu);
 
         assert_eq!(snapshot.status, MetricAvailability::Available);

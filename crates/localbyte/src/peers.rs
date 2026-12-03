@@ -865,7 +865,13 @@ impl Drop for MdnsHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
         if let Some(mdns) = self.mdns.take() {
             if let Ok(rx) = mdns.unregister(&self.fullname) {

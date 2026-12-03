@@ -191,6 +191,7 @@ exec)
   if [ "$mode" = -d ]; then /bin/rm -f dead-helper; : > socket; exit 0; fi
   if [ -e dead-helper ]; then printf 'stale socket: connection refused\n' >&2; exit 1; fi
   read -r request
+  printf '%s\n' "$request" >> requests
   case "$request" in
    *'"op":"start"'*) : > child-running; : > ever-started; /bin/cat running-response;;
    *'"op":"stop"'*) /bin/rm -f child-running; /bin/cat stopped-response;;
@@ -210,15 +211,20 @@ esac
     for name in ["docker", "nvidia-smi"] {
         std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_localbyte"))
-        .args(["--config", root.join("config.toml").to_str().unwrap()])
-        .env("PATH", root)
-        .env("XDG_STATE_HOME", root.join("state"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let daemon = ChildGuard(child);
+    // Optional packaged-binary validation; every dependency remains fixture-isolated.
+    let daemon_binary = std::env::var_os("LOCALBYTE_TEST_DAEMON")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_localbyte").into());
+    let spawn_daemon = || {
+        Command::new(&daemon_binary)
+            .args(["--config", root.join("config.toml").to_str().unwrap()])
+            .env("PATH", root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap()
+    };
+    let mut daemon = ChildGuard(spawn_daemon());
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -233,6 +239,16 @@ esac
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(20));
     }
+    let startup_calls = std::fs::read_to_string(root.join("calls")).unwrap();
+    assert!(
+        !startup_calls
+            .lines()
+            .any(|line| line.starts_with("compose ")
+                || line.starts_with("cp ")
+                || line.starts_with("exec -d ")),
+        "a fresh daemon must only observe, never restore containers/helpers/workloads"
+    );
+    assert!(!root.join("child-running").exists());
     for action in ["start", "stop"] {
         let response = client
             .post(format!("{base}/environments/llama-main/{action}"))
@@ -256,6 +272,76 @@ esac
             }
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(20));
+        }
+        if action == "start" {
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                let before: serde_json::Value = client
+                    .get(format!("{base}/snapshot"))
+                    .send()
+                    .unwrap()
+                    .json()
+                    .unwrap();
+                // Leave both an SSE connection and an incomplete HTTP request open.
+                let mut sse = std::net::TcpStream::connect(address).unwrap();
+                sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                write!(
+                    sse,
+                    "GET /api/v1/events HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                )
+                .unwrap();
+                let mut headers = [0; 1024];
+                assert!(sse.read(&mut headers).unwrap() > 0);
+                let mut slow = std::net::TcpStream::connect(address).unwrap();
+                slow.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+                let requests_before = std::fs::read_to_string(root.join("requests")).unwrap();
+                let mutations = |text: &str| {
+                    text.lines()
+                        .filter(|l| !l.contains("\"op\":\"status\""))
+                        .count()
+                };
+                let deadline = Instant::now() + Duration::from_secs(9);
+                // SAFETY: this PID is our own guarded fake-daemon child, never a workload.
+                assert_eq!(unsafe { libc::kill(daemon.0.id() as i32, signal) }, 0);
+                loop {
+                    if let Some(status) = daemon.0.try_wait().unwrap() {
+                        assert!(status.success());
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "shutdown exceeded bound with SSE/slow HTTP"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(
+                    root.join("child-running").exists(),
+                    "daemon exit must not stop inference"
+                );
+                daemon = ChildGuard(spawn_daemon());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let after: serde_json::Value = loop {
+                    if let Ok(response) = client.get(format!("{base}/snapshot")).send()
+                        && let Ok(snapshot) = response.json()
+                    {
+                        break snapshot;
+                    }
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(20));
+                };
+                assert_eq!(before["node_id"], after["node_id"]);
+                assert_ne!(before["boot_id"], after["boot_id"]);
+                assert_eq!(after["environments"][0]["server"], "ready");
+                assert_eq!(
+                    before["environments"][0]["runner"],
+                    after["environments"][0]["runner"]
+                );
+                let requests_after = std::fs::read_to_string(root.join("requests")).unwrap();
+                assert_eq!(
+                    mutations(&requests_before),
+                    mutations(&requests_after),
+                    "restart must not replay mutations"
+                );
+            }
         }
     }
     assert!(root.join("container-running").exists());

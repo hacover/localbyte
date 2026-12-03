@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -34,6 +34,7 @@ pub struct EventBus {
     revision: AtomicU64,
     tx: broadcast::Sender<SseEvent>,
     subscribers: AtomicUsize,
+    closed: AtomicBool,
 }
 
 impl EventBus {
@@ -45,7 +46,14 @@ impl EventBus {
             revision: AtomicU64::new(0),
             tx,
             subscribers: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// Ends existing SSE streams and refuses new subscriptions during shutdown.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.publish("daemon_shutdown", "", None, None);
     }
 
     /// Returns the daemon's boot identifier.
@@ -86,6 +94,9 @@ impl EventBus {
 
     /// Subscribes to invalidation events while enforcing `MAX_SSE_SUBSCRIBERS`.
     pub fn subscribe(self: &Arc<Self>) -> Result<EventSubscription, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon shutting down".into());
+        }
         let mut current = self.subscribers.load(Ordering::Acquire);
         loop {
             if current >= MAX_SSE_SUBSCRIBERS {
@@ -139,10 +150,11 @@ pub struct EventSubscription {
 impl EventSubscription {
     /// Awaits the next event, emitting `resync_required` once before closing on lag.
     pub async fn next_event(&mut self) -> Option<SseEvent> {
-        if self.finished {
+        if self.finished || self.guard.0.closed.load(Ordering::Acquire) {
             return None;
         }
         match self.rx.recv().await {
+            Ok(_) if self.guard.0.closed.load(Ordering::Acquire) => None,
             Ok(event) => Some(event),
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.finished = true;
@@ -175,7 +187,7 @@ impl Stream for EventStream {
     type Item = SseEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
+        if self.finished || self.guard.0.closed.load(Ordering::Acquire) {
             return Poll::Ready(None);
         }
         match Pin::new(&mut self.stream).poll_next(cx) {
@@ -197,6 +209,27 @@ impl Stream for EventStream {
 mod tests {
     use super::*;
     use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn shutdown_wakes_idle_streams_and_refuses_new_subscribers() {
+        let bus = EventBus::new("shutdown".into());
+        let sub = bus.subscribe().unwrap();
+        let mut stream = Box::pin(sub.into_stream());
+        let close = bus.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            close.close();
+        });
+        // A subscriber already polling must wake, not wait for the next metrics event.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while stream.next().await.is_some() {}
+        })
+        .await
+        .unwrap();
+        assert!(bus.subscribe().is_err());
+        drop(stream);
+        assert_eq!(bus.subscriber_count(), 0);
+    }
 
     #[tokio::test]
     async fn monotonic_revisions_and_payload() {
