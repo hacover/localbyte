@@ -6,11 +6,9 @@ import {
   nodeActionPath,
   nodeOperationPath,
   nodeRequestPath,
-  nodeSnapshotPath,
   request,
   type LocalSnapshot,
   type NodeSummary,
-  type NodesResponse,
   type Operation,
   type PeerSnapshotResponse,
   type PeerStatus,
@@ -20,6 +18,7 @@ import {
 import { ContainerControls } from './controls';
 import { subscribeEvents } from './events';
 import { MetricsPanel } from './metrics';
+import { DashboardReads, inventoryStale, targetStale, READ_POLL_MS } from './freshness';
 import { SelectionControls } from './selection';
 import { createSubmissionGuard, currentEnvironmentError, isOperationActive, OperationStatus } from './operation';
 
@@ -182,6 +181,9 @@ function EnvironmentView({
 function NodeCard({
   node,
   peerSnapshot,
+  unverified,
+  readError,
+  now,
   pending,
   drafts,
   onDraftChange,
@@ -190,6 +192,9 @@ function NodeCard({
 }: {
   node: NodeSummary;
   peerSnapshot?: PeerSnapshotResponse;
+  unverified: boolean;
+  readError?: string;
+  now: number;
   pending: boolean;
   drafts: Record<string, SelectionDraft>;
   onDraftChange: (key: string, patch: SelectionDraft) => void;
@@ -197,9 +202,9 @@ function NodeCard({
   act: (nodeId: string, path: string, projectId: string, selection?: Selection) => Promise<void>;
 }) {
   const effectiveStatus = peerSnapshot?.status ?? node.status;
-  const effectiveStale = node.stale || (peerSnapshot?.stale ?? false);
+  const effectiveStale = unverified || node.stale || (peerSnapshot?.stale ?? false);
   const effectiveLastSeen = peerSnapshot?.last_seen ?? node.last_seen;
-  const effectiveError = peerSnapshot?.error ?? node.error;
+  const effectiveError = readError ?? peerSnapshot?.error ?? node.error;
   const nodeBlocked = effectiveStale || effectiveStatus !== 'online';
   const snapshot = peerSnapshot?.snapshot ?? null;
 
@@ -215,7 +220,7 @@ function NodeCard({
         </div>
         <div class="badge-group">
           <span class="badge badge-role">{node.is_local ? 'local' : 'peer'}</span>
-          <span class={statusBadgeClass(effectiveStatus)}>{effectiveStatus}</span>
+          <span class={statusBadgeClass(effectiveStatus)}>{effectiveStale ? `cached: ${effectiveStatus}` : effectiveStatus}</span>
           {effectiveStale && <span class="badge badge-stale">STALE</span>}
           <span class="badge badge-time">last seen: {formatTimestamp(effectiveLastSeen)}</span>
         </div>
@@ -223,7 +228,7 @@ function NodeCard({
 
       {nodeBlocked && (
         <div class="stale-banner" role="alert">
-          Last-known snapshot is stale ({effectiveStatus}). Mutations are disabled and never queued.
+          STALE / unverified — showing cached state from {formatTimestamp(snapshot?.observed_at)}. Commands disabled until refreshed. Nothing is queued.
           {effectiveError ? ` Details: ${effectiveError}` : ''}
         </div>
       )}
@@ -236,13 +241,16 @@ function NodeCard({
       ) : (
         <>
           <p class="hint">
-            Observed at {formatTimestamp(snapshot.observed_at)} · Container Start never starts
+            Last confirmed data: {formatTimestamp(snapshot.observed_at)}
+            {snapshot.observed_at !== undefined && ` (${Math.max(0, Math.floor((now - (snapshot.observed_at > 1e12 ? snapshot.observed_at : snapshot.observed_at * 1000)) / 1000))}s ago; 30s deadline)`}
+            {' · '}Container Start never starts
             inference. Container Stop first stops owned servers; containers are preserved.
           </p>
           <MetricsPanel
             metrics={snapshot.metrics}
             stale={effectiveStale}
             nodeStatus={effectiveStatus}
+            now={now}
           />
           {snapshot.projects.map(project => {
             const projectBlocked =
@@ -297,56 +305,20 @@ function NodeCard({
 }
 
 function App() {
-  const [nodesData, setNodesData] = useState<NodesResponse>();
-  const [peerSnapshots, setPeerSnapshots] = useState<Record<string, PeerSnapshotResponse>>({});
+  const [reads] = useState(() => new DashboardReads(state => setReadState(state)));
+  const [readState, setReadState] = useState(reads.state);
+  const [now, setNow] = useState(Date.now);
+  const nodesData = readState.inventory;
+  const peerSnapshots = readState.snapshots;
   const [drafts, setDrafts] = useState<Record<string, SelectionDraft>>({});
   const [sseConnected, setSseConnected] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [checkingOutcome, setCheckingOutcome] = useState(false);
   const [trackedSubmission, setTrackedSubmission] = useState<TrackedSubmission>();
-  const resyncSeq = useRef(0);
   const submissionGuard = useRef(createSubmissionGuard());
 
-  const resync = useCallback(async () => {
-    const seq = ++resyncSeq.current;
-    try {
-      const nodesResp = await request<NodesResponse>('/api/v1/nodes');
-      if (seq !== resyncSeq.current) return;
-      setNodesData(nodesResp);
-      setError('');
-
-      const settled = await Promise.allSettled(
-        nodesResp.nodes.map(async node => {
-          const snap = await request<PeerSnapshotResponse>(nodeSnapshotPath(node.node_id));
-          return [node.node_id, snap] as const;
-        }),
-      );
-      if (seq !== resyncSeq.current) return;
-
-      setPeerSnapshots(prev => {
-        const next: Record<string, PeerSnapshotResponse> = {};
-        for (let i = 0; i < nodesResp.nodes.length; i++) {
-          const node = nodesResp.nodes[i];
-          const result = settled[i];
-          if (result.status === 'fulfilled') {
-            next[node.node_id] = result.value[1];
-          } else if (prev[node.node_id]) {
-            next[node.node_id] = {
-              ...prev[node.node_id],
-              stale: true,
-              error: String(result.reason),
-            };
-          }
-        }
-        return next;
-      });
-    } catch (e) {
-      if (seq === resyncSeq.current) {
-        setError(String(e));
-      }
-    }
-  }, []);
+  const resync = useCallback(() => reads.refresh(), [reads]);
 
   useEffect(() => {
     return subscribeEvents('/api/v1/events', {
@@ -356,12 +328,19 @@ function App() {
   }, [resync]);
 
   useEffect(() => {
-    if (sseConnected) return;
-    const timer = setInterval(() => {
-      void resync();
-    }, 10_000);
-    return () => clearInterval(timer);
-  }, [sseConnected, resync]);
+    // Read recovery is independent of EventSource's transport state.
+    const timer = setInterval(() => void resync(), READ_POLL_MS);
+    const clock = setInterval(() => setNow(Date.now()), 1000);
+    const resume = () => { setNow(Date.now()); void resync(); };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      clearInterval(timer);
+      clearInterval(clock);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [resync]);
 
   const activeSubOp = trackedSubmission?.operation;
   useEffect(() => {
@@ -411,6 +390,12 @@ function App() {
     projectId: string,
     selection?: Selection,
   ) {
+    // Evaluate the current clock and synchronous read store, not a rendered button
+    // or a closure from before an async refresh failure / silent deadline expiry.
+    if (targetStale(reads.state, nodeId, Date.now())) {
+      setError('Command not sent: target status was STALE / unverified. Refresh status before submitting a new command. Nothing was queued.');
+      return;
+    }
     if (!submissionGuard.current.tryBegin()) {
       setError('New commands on all nodes are blocked until the current request is resolved. Use Check outcome if its outcome is uncertain.');
       return;
@@ -521,10 +506,19 @@ function App() {
         </div>
         <div class="badge-group">
           <span class={`badge ${sseConnected ? 'badge-online' : 'badge-offline'}`}>
-            {sseConnected ? 'Live updates connected' : 'Live updates disconnected · refreshing every 10s'}
+            {sseConnected ? 'Update transport connected (not status verification)' : 'Update transport disconnected'}
           </span>
         </div>
       </header>
+
+      <p class={inventoryStale(readState, now) ? 'stale-banner' : 'hint'}>
+        {inventoryStale(readState, now) ? 'STALE / unverified inventory. Cached targets; commands disabled. Nothing is queued.' : 'Inventory verified'}
+        {' · Last successful inventory read: '}{formatTimestamp(readState.inventoryHealth.succeededAt)}
+        {readState.inventoryHealth.succeededAt !== undefined && ` (${Math.max(0, Math.floor((now - readState.inventoryHealth.succeededAt) / 1000))}s ago; 30s deadline)`}
+        {readState.inventoryHealth.error && ` · ${readState.inventoryHealth.error}`}
+      </p>
+      <button onClick={() => void resync()}>Refresh status</button>
+      <p class="hint">Read-only status retry; automatic reads every 10s. No commands are retried. State and metric samples expire after 30s.</p>
 
       {nodesData && (
         <nav class="node-summary-bar" aria-label="Fleet nodes">
@@ -532,8 +526,8 @@ function App() {
             <div key={node.node_id} class="node-chip">
               <strong>{node.name || node.node_id}</strong>
               <span class="badge badge-role">{node.is_local ? 'local' : 'peer'}</span>
-              <span class={statusBadgeClass(node.status)}>{node.status}</span>
-              {node.stale && <span class="badge badge-stale">STALE</span>}
+              <span class={statusBadgeClass(node.status)}>{targetStale(readState, node.node_id, now) ? `cached: ${node.status}` : node.status}</span>
+              {targetStale(readState, node.node_id, now) && <span class="badge badge-stale">STALE</span>}
               <span class="badge badge-time">{formatTimestamp(node.last_seen)}</span>
             </div>
           ))}
@@ -580,6 +574,9 @@ function App() {
             key={node.node_id}
             node={node}
             peerSnapshot={peerSnapshots[node.node_id]}
+            unverified={targetStale(readState, node.node_id, now)}
+            readError={readState.snapshotHealth[node.node_id]?.error}
+            now={now}
             pending={pending || Boolean(trackedSubmission?.uncertain)}
             drafts={drafts}
             onDraftChange={handleDraftChange}

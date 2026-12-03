@@ -331,7 +331,7 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
     },
   };
 
-  const tree = MetricsPanel({ metrics, stale: false, nodeStatus: 'online' });
+  const tree = MetricsPanel({ metrics, stale: false, nodeStatus: 'online', now: sampledAt * 1000 });
   const text = collectText(tree);
   const nodes = collectNodes(tree);
   const gpuItems = nodes.filter(

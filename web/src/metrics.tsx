@@ -5,6 +5,8 @@ import type {
   PeerStatus,
 } from './api';
 
+import { expired, timestampMs } from './freshness';
+
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 
@@ -105,24 +107,28 @@ export function MetricsPanel({
   metrics,
   stale,
   nodeStatus,
+  now = Date.now(),
 }: {
   metrics?: HostMetrics | null;
   stale: boolean;
   nodeStatus: PeerStatus;
+  now?: number;
 }) {
-  const isStale = stale || nodeStatus !== 'online';
+  const isStale = stale || nodeStatus !== 'online' || expired(metrics?.sampled_at, now);
 
   return (
     <section class={`metrics-panel${isStale ? ' metrics-stale' : ''}`}>
       <header class="metrics-header">
         <div>
           <h3>Workstation metrics</h3>
-          <p class="node-meta">Sampled: {formatSampledAt(metrics?.sampled_at)}</p>
+          <p class="node-meta">Sampled: {formatSampledAt(metrics?.sampled_at)}
+            {timestampMs(metrics?.sampled_at) !== undefined && ` (${Math.max(0, Math.floor((now - timestampMs(metrics?.sampled_at)!) / 1000))}s ago; 30s deadline)`}
+          </p>
         </div>
         {isStale && (
           <div class="badge-group">
             <span class="badge badge-stale">STALE</span>
-            <span class="hint">Cached metrics ({nodeStatus})</span>
+            <span class="hint">Cached metrics — not current ({nodeStatus}); retained values, not a new sample</span>
           </div>
         )}
       </header>
