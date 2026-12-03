@@ -325,6 +325,7 @@ impl Manager {
         let id = op.id.clone();
         let start = action == "start";
         thread::spawn(move || {
+            gate._project.wait_for_observation();
             let (result, launch_nonce) = if start {
                 manager.start(selected.as_ref().unwrap())
             } else {
@@ -407,16 +408,10 @@ impl Manager {
             .cloned()
     }
     pub fn snapshot(self: &Arc<Self>) -> Snapshot {
-        if let Ok(_gate) = self.acquire()
-            && let Err(error) = self.observe()
-        {
-            let mut s = self.snapshot.lock().unwrap();
-            if s.container != "missing" && s.container != "stopped" {
-                s.server = "unknown".into();
-            }
-            s.error = Some(error);
-            s.runner = None;
-            s.active = None;
+        // Serialize observations with controls, without advertising a read as a mutation.
+        // Contending readers use the last completed observation, never partial probe state.
+        if let Ok(_gate) = self.project_gate.acquire_observation() {
+            let _ = self.observe();
         }
         let inventory = crate::models::inventory(&self.config.environment);
         let mut s = self.snapshot.lock().unwrap().clone();
@@ -430,7 +425,7 @@ impl Manager {
                 s.inventory_error = Some(e);
             }
         }
-        s.busy = self.busy.load(Ordering::Acquire) || self.project_gate.0.load(Ordering::Acquire);
+        s.busy = self.busy.load(Ordering::Acquire) || self.project_gate.is_busy();
         s
     }
     pub(crate) fn control_container(&self) -> Result<Container, String> {
@@ -450,17 +445,21 @@ impl Manager {
         self.stop_confirmed(&c)
     }
     pub(crate) fn refresh_control(&self, error: Option<&String>) {
-        if let Err(observation) = self.observe() {
-            let mut s = self.snapshot.lock().unwrap();
-            s.active = None;
-            s.runner = None;
-            s.error = Some(observation);
-        }
+        let _ = self.observe();
         if let Some(error) = error {
             self.snapshot.lock().unwrap().error = Some(error.clone());
         }
     }
     fn record(&self, container: &str, server: &str, runner: Option<Status>) {
+        self.record_observation(container, server, runner, None);
+    }
+    fn record_observation(
+        &self,
+        container: &str,
+        server: &str,
+        runner: Option<Status>,
+        error: Option<String>,
+    ) {
         let mut s = self.snapshot.lock().unwrap();
         s.container = container.into();
         s.server = server.into();
@@ -476,7 +475,7 @@ impl Manager {
             None
         };
         s.runner = runner;
-        s.error = None;
+        s.error = error;
     }
     fn observed_ready(&self, c: &Container, s: &Status) -> Result<bool, String> {
         if s.state != "running" || s.pid.is_none() {
@@ -509,27 +508,41 @@ impl Manager {
     fn observe(&self) -> Result<(), String> {
         let c = self.backend.container(false).inspect_err(|error| {
             if error.starts_with("container missing") {
-                self.record("missing", "stopped", None);
+                self.record_observation("missing", "stopped", None, Some(error.clone()));
             } else {
-                self.record("error", "unknown", None);
+                self.record_observation("error", "unknown", None, Some(error.clone()));
             }
         })?;
         if !c.running {
             self.record("stopped", "stopped", None);
             return Ok(());
         }
-        self.record("running", "unknown", None);
-        self.backend.connect(&c, false)?;
-        let status = self.backend.request(&c, Command::Status)?;
-        let server = if self.observed_ready(&c, &status)? {
-            "ready"
-        } else if status.state == "running" {
-            "unhealthy"
-        } else {
-            &status.state
-        };
-        self.record("running", server, Some(status.clone()));
-        Ok(())
+        // Probe off-snapshot: another GET may skip the held observation gate and
+        // clone the cache while connect/status/health is in flight. Publish only
+        // a completed result, including errors, with one snapshot lock acquisition.
+        let result = (|| {
+            self.backend.connect(&c, false)?;
+            let status = self.backend.request(&c, Command::Status)?;
+            let server = if self.observed_ready(&c, &status)? {
+                "ready"
+            } else if status.state == "running" {
+                "unhealthy"
+            } else {
+                &status.state
+            }
+            .to_owned();
+            Ok::<_, String>((server, status))
+        })();
+        match result {
+            Ok((server, status)) => {
+                self.record("running", &server, Some(status));
+                Ok(())
+            }
+            Err(error) => {
+                self.record_observation("running", "unknown", None, Some(error.clone()));
+                Err(error)
+            }
+        }
     }
     fn start(&self, selected: &Selection) -> (Result<(), String>, Option<String>) {
         let mut launch_nonce = None;

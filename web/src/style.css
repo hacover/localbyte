@@ -1,7 +1,14 @@
 :root {
   color-scheme: light dark;
   font-family: system-ui, sans-serif;
+  line-height: 1.5;
+  background: Canvas;
+  color: CanvasText;
 }
+
+* { box-sizing: border-box; }
+
+p, .node-meta, summary { overflow-wrap: anywhere; }
 
 main {
   max-width: 64rem;
@@ -165,7 +172,7 @@ section {
 
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
   gap: 0.75rem;
 }
 
@@ -177,7 +184,15 @@ section {
 
 .metric-card p {
   margin: 0.4rem 0 0;
+  font-variant-numeric: tabular-nums;
 }
+
+.metric-value {
+  font-size: 1.5rem;
+  font-weight: 650;
+}
+
+.metric-detail { display: block; font-size: 0.85rem; }
 
 .metric-card-gpus {
   grid-column: 1 / -1;
@@ -220,11 +235,16 @@ section {
   gap: 1rem;
   margin-top: 0.35rem;
   font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .env-group {
-  margin-top: 0.75rem;
+  margin-top: 1.25rem;
+  border-top: 1px solid #8886;
+  padding-top: 1rem;
 }
+
+.env-group > h4 { margin: 0 0 0.4rem; }
 
 .env-card {
   margin-top: 0.5rem;
@@ -241,10 +261,42 @@ dd {
   overflow-wrap: anywhere;
 }
 
+button, select { font: inherit; border: 1px solid #8889; border-radius: 0.35rem; }
+
 button {
   padding: 0.6rem 1rem;
-  margin: 0.5rem 0.5rem 0.5rem 0;
+  min-height: 2.75rem;
+  cursor: pointer;
 }
+
+button:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
+button:not(:disabled):hover { background: color-mix(in srgb, CanvasText 12%, Canvas); }
+:focus-visible { outline: 3px solid #3b82f6; outline-offset: 3px; }
+
+.primary-button { border-color: #3b82f6; background: color-mix(in srgb, #3b82f6 18%, Canvas); font-weight: 650; }
+.stop-button { border-style: dashed; }
+
+.container-actions, .server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin: 0.75rem 0;
+}
+
+.selection-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 1rem 0;
+}
+.selection-controls label { display: flex; flex-direction: column; font-weight: 650; min-width: 0; }
+.field-help { display: block; font-weight: 400; flex: 1; }
+select { width: 100%; min-width: 0; padding: 0.6rem; min-height: 2.75rem; background: Canvas; color: CanvasText; }
+.target-note { border-left: 3px solid #3b82f6; padding-left: 0.75rem; }
+.operation-history { margin: 0.75rem 0; padding: 0.6rem; border: 1px solid #8886; border-radius: 0.35rem; }
+summary { cursor: pointer; }
+.historical-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+.submission-banner h2 { font-size: 1rem; margin: 0; }
 
 [role='alert'] {
   color: #da7030;
@@ -258,6 +310,10 @@ pre {
 }
 
 @media (max-width: 600px) {
+  main { margin: 0 auto; padding: 0.75rem; }
+  section { padding: 0.8rem; }
+  .selection-controls { grid-template-columns: minmax(0, 1fr); }
+  .container-actions button, .server-actions button { width: 100%; }
   dl {
     display: block;
   }

@@ -21,6 +21,7 @@ import { ContainerControls } from './controls';
 import { subscribeEvents } from './events';
 import { MetricsPanel } from './metrics';
 import { SelectionControls } from './selection';
+import { createSubmissionGuard, currentEnvironmentError, isOperationActive, OperationStatus } from './operation';
 
 interface SelectionDraft {
   version?: string;
@@ -34,10 +35,6 @@ interface TrackedSubmission {
   operation?: Operation;
   uncertain: boolean;
   message?: string;
-}
-
-function isOperationActive(state?: string): boolean {
-  return state === 'accepted' || state === 'running' || state === 'queued';
 }
 
 function formatTimestamp(ts: number | null | undefined): string {
@@ -107,12 +104,14 @@ function EnvironmentView({
     snapshot.models.some(m => m.id === chosenModel);
   const modelName = (id: string) => snapshot.models.find(m => m.id === id)?.path ?? id;
   const busy = blocked || snapshot.busy;
+  const currentError = currentEnvironmentError(snapshot.error, snapshot.operation);
 
   return (
     <section class="env-card">
       <h4>
-        Environment {snapshot.environment} · project {snapshot.project} · service {snapshot.service}
+        Inference server · {snapshot.environment}
       </h4>
+      <p class="node-meta">Target: node <code>{nodeId}</code> · project {snapshot.project} · service {snapshot.service}</p>
       <SelectionControls
         snapshot={snapshot}
         version={chosenVersion}
@@ -124,7 +123,7 @@ function EnvironmentView({
       {snapshot.inventory_error && <p role="alert">Inventory: {snapshot.inventory_error}</p>}
       {snapshot.requested && (
         <p>
-          Requested: {snapshot.requested.version} / {modelName(snapshot.requested.model)}
+          Last requested: preset <strong>{snapshot.requested.version}</strong> · model {modelName(snapshot.requested.model)}
         </p>
       )}
       <dl>
@@ -137,12 +136,16 @@ function EnvironmentView({
         </dd>
       </dl>
       <p>
-        Active:{' '}
+        Confirmed active:{' '}
         {snapshot.active
-          ? `${snapshot.active.version} / ${modelName(snapshot.active.model)}`
+          ? `preset ${snapshot.active.version} · model ${modelName(snapshot.active.model)}`
           : 'none confirmed ready'}
       </p>
+      {!valid && <p class="hint">Choose an available runtime preset and model before starting.</p>}
+      {busy && <p class="hint" role="status">Controls unavailable: node not current, or a project request is pending / unresolved. Check node status and the latest request above.</p>}
+      <div class="server-actions" role="group" aria-label={`Server controls for ${snapshot.environment} on node ${nodeId}`}>
       <button
+        class="primary-button"
         disabled={busy || !valid}
         onClick={() =>
           void act(nodeId, nodeActionPath(nodeId, snapshot.environment, 'start'), snapshot.project, {
@@ -154,6 +157,7 @@ function EnvironmentView({
         Start / switch server: {snapshot.environment}
       </button>
       <button
+        class="stop-button"
         disabled={busy}
         onClick={() =>
           void act(nodeId, nodeActionPath(nodeId, snapshot.environment, 'stop'), snapshot.project)
@@ -161,15 +165,10 @@ function EnvironmentView({
       >
         Stop server: {snapshot.environment} (keep container)
       </button>
-      <p class="hint">Switching interrupts requests. Failure leaves the server stopped; no rollback.</p>
-      {snapshot.operation && (
-        <p>
-          Operation {snapshot.operation.id}: {snapshot.operation.action} — {snapshot.operation.state}
-        </p>
-      )}
-      {(snapshot.error || snapshot.operation?.error) && (
-        <p role="alert">{snapshot.error || snapshot.operation?.error}</p>
-      )}
+      </div>
+      <p class="hint">Server controls do not stop the container. Switching interrupts requests. Failure leaves the server stopped; no rollback.</p>
+      {currentError && <p role="alert">Environment error: {currentError}</p>}
+      <OperationStatus operation={snapshot.operation} />
       {snapshot.runner?.diagnostics && (
         <details>
           <summary>Bounded runner diagnostics</summary>
@@ -230,6 +229,7 @@ function NodeCard({
       )}
 
       {!nodeBlocked && effectiveError && <p role="alert">{effectiveError}</p>}
+      <p class="target-note">All controls in this card target <strong>{node.name || node.node_id}</strong> (<code>{node.node_id}</code>) — {node.is_local ? 'this dashboard’s host' : 'remote peer, not the dashboard host'}.</p>
 
       {!snapshot ? (
         <p class="hint">Snapshot unavailable for this node.</p>
@@ -256,22 +256,20 @@ function NodeCard({
                   Project {project.id} · Compose {project.project_name}
                 </h3>
                 <p class="node-meta">{project.compose_file}</p>
+                <h4>Project containers · all services</h4>
+                <p class="hint">Start prepares containers only, not inference. Stop first stops owned servers across this project; containers are preserved.</p>
                 <ContainerControls
                   nodeId={node.node_id}
                   project={project}
                   busy={projectBlocked}
                   onAction={path => void act(node.node_id, path, project.id)}
                 />
-                {project.operation && (
-                  <p>
-                    Operation {project.operation.id}: {project.operation.action} —{' '}
-                    {project.operation.state} {project.operation.error}
-                  </p>
-                )}
+                <OperationStatus operation={project.operation} />
                 {snapshot.environments
                   .filter(e => e.project === project.id)
                   .map(e => (
                     <div key={`${node.node_id}:${e.environment}`} class="env-group">
+                      <h4>Service container · {e.service}</h4>
                       <ContainerControls
                         nodeId={node.node_id}
                         project={project}
@@ -308,6 +306,7 @@ function App() {
   const [checkingOutcome, setCheckingOutcome] = useState(false);
   const [trackedSubmission, setTrackedSubmission] = useState<TrackedSubmission>();
   const resyncSeq = useRef(0);
+  const submissionGuard = useRef(createSubmissionGuard());
 
   const resync = useCallback(async () => {
     const seq = ++resyncSeq.current;
@@ -412,12 +411,17 @@ function App() {
     projectId: string,
     selection?: Selection,
   ) {
+    if (!submissionGuard.current.tryBegin()) {
+      setError('New commands on all nodes are blocked until the current request is resolved. Use Check outcome if its outcome is uncertain.');
+      return;
+    }
     const requestId = createRequestId();
     setPending(true);
     setError('');
     setTrackedSubmission({ nodeId, requestId, projectId, uncertain: false });
     try {
       const op = await request<Operation>(path, true, fetch, selection, requestId);
+      submissionGuard.current.resolve();
       setTrackedSubmission({
         nodeId,
         requestId,
@@ -441,6 +445,7 @@ function App() {
         });
         setError(detail);
       } else {
+        submissionGuard.current.resolve();
         setTrackedSubmission(undefined);
         setError(String(e));
       }
@@ -457,6 +462,7 @@ function App() {
     try {
       const res = await request<unknown>(nodeRequestPath(nodeId, requestId));
       const op = extractOperation(res);
+      submissionGuard.current.resolve();
       if (op) {
         setTrackedSubmission(prev =>
           prev && prev.requestId === requestId
@@ -477,6 +483,7 @@ function App() {
       void resync();
     } catch (e) {
       if (e instanceof ApiRequestError && e.status === 404) {
+        submissionGuard.current.resolve();
         const msg = `No operation found for request ${requestId}; the request was not accepted by node ${nodeId}.`;
         setTrackedSubmission(prev =>
           prev && prev.requestId === requestId
@@ -509,12 +516,12 @@ function App() {
         <div>
           <h1>localbyte</h1>
           <p class="node-meta">
-            Multi-node projects, environments, versions and models · trusted LAN only
+            Multi-node containers and inference servers · trusted LAN only
           </p>
         </div>
         <div class="badge-group">
           <span class={`badge ${sseConnected ? 'badge-online' : 'badge-offline'}`}>
-            {sseConnected ? 'SSE connected' : 'SSE disconnected · 10s poll'}
+            {sseConnected ? 'Live updates connected' : 'Live updates disconnected · refreshing every 10s'}
           </span>
         </div>
       </header>
@@ -538,7 +545,10 @@ function App() {
       {trackedSubmission && (
         <section
           class={`submission-banner${trackedSubmission.uncertain ? ' uncertain-banner' : ''}`}
+          role="status"
+          aria-live="polite"
         >
+          <h2>{trackedSubmission.uncertain ? 'Outcome uncertain — do not re-send' : pending ? 'Submitting request…' : isOperationActive(observedOp?.state) ? 'Operation in progress' : 'Latest request'}</h2>
           <p>
             Request <code>{trackedSubmission.requestId}</code> on node{' '}
             <code>{trackedSubmission.nodeId}</code>
@@ -548,6 +558,12 @@ function App() {
                 ? ` — ${trackedSubmission.message}`
                 : ' — submitting…'}
           </p>
+          {!pending && !checkingOutcome && !trackedSubmission.uncertain && !isOperationActive(observedOp?.state) && (
+            <button onClick={() => setTrackedSubmission(undefined)}>Dismiss result</button>
+          )}
+          {(pending || trackedSubmission.uncertain) && (
+            <p class="hint">New commands on all nodes are blocked until this request is resolved. Checking the outcome never re-sends it.</p>
+          )}
           {trackedSubmission.uncertain && (
             <button disabled={checkingOutcome} onClick={() => void checkOutcome()}>
               {checkingOutcome ? 'Checking outcome…' : 'Check outcome'}
@@ -564,11 +580,12 @@ function App() {
             key={node.node_id}
             node={node}
             peerSnapshot={peerSnapshots[node.node_id]}
-            pending={pending}
+            pending={pending || Boolean(trackedSubmission?.uncertain)}
             drafts={drafts}
             onDraftChange={handleDraftChange}
             activeOperationProject={
-              trackedSubmission?.nodeId === node.node_id && isOperationActive(observedOp?.state)
+              trackedSubmission?.nodeId === node.node_id &&
+              (trackedSubmission.uncertain || isOperationActive(observedOp?.state))
                 ? trackedSubmission.projectId
                 : undefined
             }

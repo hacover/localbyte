@@ -12,8 +12,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
 };
@@ -124,22 +124,76 @@ impl Workstation {
     }
 }
 
-pub(crate) struct ProjectGate(pub AtomicBool);
-pub(crate) struct ProjectGuard(Arc<ProjectGate>);
+pub(crate) struct ProjectGate {
+    state: Mutex<ProjectGateState>,
+    observation_done: Condvar,
+}
+#[derive(Default)]
+struct ProjectGateState {
+    observing: bool,
+    mutating: bool,
+}
+pub(crate) struct ProjectGuard {
+    gate: Arc<ProjectGate>,
+    mutation: bool,
+}
 impl ProjectGate {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(AtomicBool::new(false)))
+        Arc::new(Self {
+            state: Mutex::new(ProjectGateState::default()),
+            observation_done: Condvar::new(),
+        })
     }
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<ProjectGuard, String> {
-        self.0
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "project busy".to_owned())?;
-        Ok(ProjectGuard(self.clone()))
+        self.acquire_kind(true)
+    }
+    pub(crate) fn acquire_observation(self: &Arc<Self>) -> Result<ProjectGuard, String> {
+        self.acquire_kind(false)
+    }
+    pub(crate) fn is_busy(&self) -> bool {
+        self.state.lock().unwrap().mutating
+    }
+    fn acquire_kind(self: &Arc<Self>, mutation: bool) -> Result<ProjectGuard, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.mutating || (!mutation && state.observing) {
+            return Err("project busy".into());
+        }
+        if mutation {
+            // Reserve immediately, even during a read. Only the worker waits for
+            // that read, so admission never queues competing mutations.
+            state.mutating = true;
+        } else {
+            state.observing = true;
+        }
+        Ok(ProjectGuard {
+            gate: self.clone(),
+            mutation,
+        })
+    }
+}
+impl ProjectGuard {
+    /// Drain the pre-existing observation before any mutation backend access.
+    /// The reservation prevents new observations from starving this worker.
+    pub(crate) fn wait_for_observation(&self) {
+        assert!(self.mutation);
+        let state = self.gate.state.lock().unwrap();
+        drop(
+            self.gate
+                .observation_done
+                .wait_while(state, |s| s.observing)
+                .unwrap(),
+        );
     }
 }
 impl Drop for ProjectGuard {
     fn drop(&mut self) {
-        self.0.0.store(false, Ordering::Release);
+        let mut state = self.gate.state.lock().unwrap();
+        if self.mutation {
+            state.mutating = false;
+        } else {
+            state.observing = false;
+            self.gate.observation_done.notify_all();
+        }
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -283,7 +337,7 @@ impl Fleet {
                     .iter()
                     .map(|m| m.config.environment.service.clone())
                     .collect(),
-                busy: gate.0.load(Ordering::Acquire),
+                busy: gate.is_busy(),
                 operation: records
                     .iter()
                     .rev()
@@ -500,6 +554,7 @@ impl Fleet {
         let service = service.map(str::to_owned);
         let start = action == "start";
         thread::spawn(move || {
+            project_guard.wait_for_observation();
             let result = (|| {
                 // Validate all affected containers before disrupting any owned server.
                 let before = affected

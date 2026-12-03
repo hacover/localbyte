@@ -23,6 +23,9 @@ struct Fake {
     calls: Arc<Mutex<Vec<String>>>,
     block: AtomicBool,
     entered: AtomicBool,
+    block_observation: AtomicBool,
+    observation_entered: AtomicBool,
+    observation_failure: AtomicBool,
     stop_failure: AtomicBool,
     recreate: AtomicBool,
 }
@@ -52,6 +55,15 @@ impl Backend for Fake {
                     return Err("owned cleanup unconfirmed".into());
                 }
                 *self.status.lock().unwrap() = Status::default();
+            }
+            Command::Status => {
+                self.observation_entered.store(true, Ordering::SeqCst);
+                while self.block_observation.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if self.observation_failure.load(Ordering::SeqCst) {
+                    return Err("status transport failed".into());
+                }
             }
             Command::Start { launch } => {
                 self.calls
@@ -148,6 +160,9 @@ impl Fixture {
                 calls: calls.clone(),
                 block: AtomicBool::new(false),
                 entered: AtomicBool::new(false),
+                block_observation: AtomicBool::new(false),
+                observation_entered: AtomicBool::new(false),
+                observation_failure: AtomicBool::new(false),
                 stop_failure: AtomicBool::new(false),
                 recreate: AtomicBool::new(false),
             });
@@ -185,6 +200,210 @@ fn wait(fleet: &Fleet, op: Operation) -> Operation {
     until(|| !fleet.snapshot().environments.iter().any(|e| e.busy));
     fleet.operation(&op.id).unwrap()
 }
+#[test]
+fn concurrent_observations_do_not_advertise_mutation_busy() {
+    let f = Fixture::new();
+    // Reproduce an idle dashboard after a successful stop, with a slow status read.
+    let op = f.fleet.submit_environment("a", "stop", None).unwrap();
+    assert_eq!(wait(&f.fleet, op).state, "succeeded");
+    let fake = &f.fakes[1]; // "a" is observed first in project "one".
+    fake.observation_entered.store(false, Ordering::SeqCst);
+    fake.block_observation.store(true, Ordering::SeqCst);
+    let fleet = f.fleet.clone();
+    let observer = thread::spawn(move || fleet.snapshot());
+    until(|| fake.observation_entered.load(Ordering::SeqCst));
+
+    let snapshot = f.fleet.snapshot();
+    fake.block_observation.store(false, Ordering::SeqCst);
+    let observed = observer.join().unwrap();
+
+    for s in [&snapshot, &observed] {
+        assert!(s.environments.iter().all(|e| !e.busy));
+        assert!(s.projects.iter().all(|p| !p.busy));
+        let a = s
+            .environments
+            .iter()
+            .find(|e| e.environment == "a")
+            .unwrap();
+        assert_eq!(a.operation.as_ref().unwrap().state, "succeeded");
+    }
+    assert_eq!(observed.environments[0].server, "stopped");
+    let op = f.fleet.submit_environment("a", "stop", None).unwrap();
+    assert_eq!(wait(&f.fleet, op).state, "succeeded");
+}
+
+#[test]
+fn overlapping_observations_preserve_completed_readiness_and_active() {
+    let f = Fixture::new();
+    let op = f.fleet.submit_environment("a", "start", None).unwrap();
+    assert_eq!(wait(&f.fleet, op).state, "succeeded");
+    let baseline = f
+        .fleet
+        .snapshot()
+        .environments
+        .into_iter()
+        .find(|e| e.environment == "a")
+        .unwrap();
+    assert_eq!(baseline.server, "ready");
+    assert!(baseline.active.is_some());
+    let fake = &f.fakes[1];
+
+    // Hold a real read after container inspection, while other dashboard/peer
+    // reads must use the last completed observation, not an intermediate state.
+    for fail in [false, true] {
+        fake.observation_entered.store(false, Ordering::SeqCst);
+        fake.block_observation.store(true, Ordering::SeqCst);
+        fake.observation_failure.store(fail, Ordering::SeqCst);
+        let fleet = f.fleet.clone();
+        let observer = thread::spawn(move || fleet.snapshot());
+        until(|| fake.observation_entered.load(Ordering::SeqCst));
+        let overlapping: Vec<_> = (0..4).map(|_| f.fleet.snapshot()).collect();
+        // Always release the held read before assertions, even on regression.
+        fake.block_observation.store(false, Ordering::SeqCst);
+        let completed = observer.join().unwrap();
+        for snapshot in overlapping {
+            assert!(snapshot.projects.iter().all(|p| !p.busy));
+            let a = snapshot
+                .environments
+                .iter()
+                .find(|e| e.environment == "a")
+                .unwrap();
+            assert!(!a.busy);
+            assert_eq!(a.server, "ready");
+            assert_eq!(
+                serde_json::to_value(&a.active).unwrap(),
+                serde_json::to_value(&baseline.active).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&a.runner).unwrap(),
+                serde_json::to_value(&baseline.runner).unwrap()
+            );
+            assert_eq!(a.error, None);
+            assert_eq!(a.operation.as_ref().unwrap().state, "succeeded");
+        }
+        let a = completed
+            .environments
+            .iter()
+            .find(|e| e.environment == "a")
+            .unwrap();
+        if fail {
+            assert_eq!(a.container, "running");
+            assert_eq!(a.server, "unknown");
+            assert!(a.active.is_none());
+            assert!(a.runner.is_none());
+            assert_eq!(a.error.as_deref(), Some("status transport failed"));
+        } else {
+            assert_eq!(a.server, "ready");
+            assert_eq!(
+                serde_json::to_value(&a.active).unwrap(),
+                serde_json::to_value(&baseline.active).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&a.runner).unwrap(),
+                serde_json::to_value(&baseline.runner).unwrap()
+            );
+        }
+    }
+    fake.observation_failure.store(false, Ordering::SeqCst);
+    let recovered = f.fleet.snapshot();
+    let a = recovered
+        .environments
+        .iter()
+        .find(|e| e.environment == "a")
+        .unwrap();
+    assert_eq!(a.server, "ready");
+    assert_eq!(
+        serde_json::to_value(&a.active).unwrap(),
+        serde_json::to_value(&baseline.active).unwrap()
+    );
+    assert!(a.error.is_none());
+}
+
+#[test]
+fn idle_mutations_are_admitted_during_observation_and_drain_it_before_execution() {
+    // Cover service Start, repeated server Stop, and both Compose control scopes.
+    for (project_control, action) in [
+        (false, "start"),
+        (false, "stop"),
+        (true, "start"),
+        (true, "stop"),
+    ] {
+        let f = Fixture::new();
+        let op = f.fleet.submit_environment("a", "stop", None).unwrap();
+        assert_eq!(wait(&f.fleet, op).state, "succeeded");
+        let fake = &f.fakes[1];
+        fake.calls.lock().unwrap().clear();
+        fake.observation_entered.store(false, Ordering::SeqCst);
+        fake.block_observation.store(true, Ordering::SeqCst);
+        let fleet = f.fleet.clone();
+        let observer = thread::spawn(move || fleet.snapshot());
+        until(|| fake.observation_entered.load(Ordering::SeqCst));
+
+        let start = Instant::now();
+        let accepted = if project_control {
+            f.fleet.submit("one", None, action)
+        } else {
+            f.fleet.submit_environment("a", action, None)
+        };
+        let elapsed = start.elapsed();
+        // Always release the fake read, including when admission regresses.
+        if accepted.is_err() {
+            fake.block_observation.store(false, Ordering::SeqCst);
+            observer.join().unwrap();
+            panic!("idle mutation rejected: {accepted:?}");
+        }
+        let op = accepted.unwrap();
+        assert!(elapsed < Duration::from_millis(100));
+        // Give the worker a chance to run while the observation is still held.
+        thread::sleep(Duration::from_millis(20));
+        assert!(
+            fake.calls.lock().unwrap().is_empty(),
+            "worker raced the observation"
+        );
+        assert!(
+            f.fleet
+                .snapshot()
+                .projects
+                .iter()
+                .find(|p| p.project.id == "one")
+                .unwrap()
+                .busy
+        );
+        assert!(
+            f.fleet
+                .submit_environment("z", "stop", None)
+                .unwrap_err()
+                .contains("busy")
+        );
+        assert!(
+            f.fleet
+                .submit("one", None, "stop")
+                .unwrap_err()
+                .contains("busy")
+        );
+        assert_eq!(f.fleet.operation(&op.id).unwrap().state, "running");
+        fake.block_observation.store(false, Ordering::SeqCst);
+        observer.join().unwrap();
+        assert_eq!(wait(&f.fleet, op).state, "succeeded");
+        assert!(!fake.calls.lock().unwrap().is_empty());
+        let snapshot = f.fleet.snapshot();
+        let a = snapshot
+            .environments
+            .iter()
+            .find(|e| e.environment == "a")
+            .unwrap();
+        assert_eq!(
+            a.server,
+            if !project_control && action == "start" {
+                "ready"
+            } else {
+                "stopped"
+            }
+        );
+        assert!(snapshot.projects.iter().all(|p| !p.busy));
+    }
+}
+
 #[test]
 fn project_environment_overlap_rejects_without_waiting_and_independent_projects_progress() {
     let f = Fixture::new();

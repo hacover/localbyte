@@ -19,6 +19,7 @@ import { ContainerControls } from './controls';
 import { SelectionControls } from './selection';
 import { subscribeEvents } from './events';
 import { MetricsPanel, formatSampledAt } from './metrics';
+import { createSubmissionGuard, currentEnvironmentError, isOperationActive, OperationStatus } from './operation';
 import { toChildArray, type VNode } from 'preact';
 
 test('switch posts selected IDs literally once, never executable or filesystem input', async () => {
@@ -31,7 +32,7 @@ test('switch posts selected IDs literally once, never executable or filesystem i
   }, selection);
   assert.equal(calls, 1);
 });
-test('selectors show configured versions and grouped models, use IDs and disable while busy', () => {
+test('selectors explain runtime presets separately from models, use IDs and disable while busy', () => {
   const snapshot = { versions: ['a', 'b'], models: [{ id: 'opaque', path: 'split-00001-of-00002.gguf', files: ['one', 'two'], size: 2 }] } as Snapshot;
   let selected = '';
   for (const busy of [false, true]) {
@@ -43,6 +44,10 @@ test('selectors show configured versions and grouped models, use IDs and disable
       for (const child of toChildArray(n.props.children as never)) walk(child);
     }
     walk(tree);
+    assert.match(collectText(tree), /Runtime preset/);
+    assert.match(collectText(tree), /executable, arguments, working directory and environment/);
+    assert.match(collectText(tree), /not a software version/);
+    assert.match(collectText(tree), /Changes apply only when you start \/ switch/);
     const selects = nodes.filter(n => n.type === 'select');
     assert.equal(selects.length, 2);
     assert.ok(selects.every(n => n.props.disabled === busy));
@@ -342,7 +347,9 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
   assert.ok(text.includes(formatSampledAt(sampledAt)));
   assert.match(text, /37\.5%/);
   assert.match(text, /16 logical cores/);
-  assert.match(text, /8\.0 GiB \/ 32\.0 GiB \(25\.0%\)/);
+  assert.match(text, /25\.0%/);
+  assert.match(text, /8\.0 GiB \/ 32\.0 GiB used/);
+  assert.equal(nodes.filter(n => n.props.class === 'metric-value').length, 2);
   assert.match(text, /GPU 0: RTX 4090/);
   assert.match(text, /UUID: GPU-1111/);
   assert.match(text, /65%/);
@@ -419,7 +426,7 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   assert.match(textB, /Utilization: Unavailable/);
   assert.match(textB, /VRAM: Unavailable/);
   assert.match(textB, /NVML device query failed/);
-  assert.doesNotMatch(textB, /\b0\.0%\b|\b0%\b|0\.0 GiB|0\.0 MiB/);
+  assert.doesNotMatch(textB, /(?<![\d.])0(?:\.0)?%|(?<![\d.])0\.0 (?:GiB|MiB)/);
 
   const treeMissing = MetricsPanel({ metrics: undefined, stale: false, nodeStatus: 'online' });
   const textMissing = collectText(treeMissing);
@@ -456,6 +463,61 @@ test('MetricsPanel renders an explicit STALE indicator when a peer is disconnect
   assert.equal(collectText(badgesStale[0]), 'STALE');
   assert.match(String(treeStale.props.class), /metrics-stale/);
   assert.match(collectText(treeStale), /STALE/);
+});
+
+test('operation history is collapsed, preserves errors and does not masquerade as a live alert', () => {
+  const operation = { id: 'old-failure', action: 'start', state: 'failed', error: 'readiness timed out' };
+  const tree = OperationStatus({ operation });
+  assert.ok(tree);
+  assert.equal(tree.type, 'details');
+  assert.notEqual(tree.props.open, true);
+  assert.match(collectText(tree), /Last operation: start — failed \(history\)/);
+  assert.match(collectText(tree), /readiness timed out/);
+  assert.ok(collectNodes(tree).every(n => n.props.role !== 'alert'));
+  assert.equal(currentEnvironmentError(operation.error, operation), null);
+  assert.equal(currentEnvironmentError('new observation failure', operation), 'new observation failure');
+  assert.equal(currentEnvironmentError(operation.error, { ...operation, state: 'running' }), operation.error);
+  assert.equal(currentEnvironmentError('observation failure', null), 'observation failure');
+  assert.equal(OperationStatus({ operation: null }), null);
+});
+
+test('submission guard protects the single tracker across nodes and projects until outcome resolution', () => {
+  const guard = createSubmissionGuard();
+  let tracked = '';
+  let posts = 0;
+  const submit = (target: string) => {
+    if (!guard.tryBegin()) return false;
+    tracked = target;
+    posts++;
+    return true;
+  };
+  assert.equal(submit('node-a/project-a/request-1'), true);
+  // Before any state rerender, a second click cannot replace the tracker.
+  assert.equal(submit('node-b/project-b/request-2'), false);
+  // A timeout or failed outcome lookup deliberately does not resolve the latch.
+  assert.equal(submit('node-a/project-c/request-3'), false);
+  assert.equal(tracked, 'node-a/project-a/request-1');
+  assert.equal(posts, 1);
+  // A known acceptance/rejection, successful lookup or definitive 404 releases it.
+  guard.resolve();
+  assert.equal(submit('node-b/project-b/request-4'), true);
+  assert.equal(tracked, 'node-b/project-b/request-4');
+  assert.equal(posts, 2);
+  assert.equal(submit('node-c/project-c/request-5'), false);
+  guard.resolve();
+  assert.equal(submit('node-c/project-c/request-6'), true);
+});
+
+test('active operations retain prominent live feedback for every in-flight state', () => {
+  for (const state of ['accepted', 'queued', 'running']) {
+    assert.equal(isOperationActive(state), true);
+    const tree = OperationStatus({ operation: { id: 'op', action: 'stop', state, error: null } });
+    assert.ok(tree);
+    assert.equal(tree.props.role, 'status');
+    assert.match(collectText(tree), new RegExp(`In progress: stop — ${state}`));
+  }
+  assert.equal(isOperationActive('succeeded'), false);
+  assert.equal(isOperationActive(undefined), false);
 });
 
 test('subscribeEvents triggers resync on metrics_changed SSE events', async () => {

@@ -22,11 +22,11 @@ export function ContainerControls({
       ? nodeControlPath(nodeId, project.id, action, service)
       : controlPath(project.id, action, service);
   return (
-    <div>
+    <div class="container-actions" role="group" aria-label={`Container controls for ${target}${nodeId ? ` on node ${nodeId}` : ''}`}>
       <button disabled={busy} onClick={() => onAction(pathFor('start'))}>
         Start containers: {target}
       </button>
-      <button disabled={busy} onClick={() => onAction(pathFor('stop'))}>
+      <button class="stop-button" disabled={busy} onClick={() => onAction(pathFor('stop'))}>
         Stop containers: {target} (preserve)
       </button>
     </div>

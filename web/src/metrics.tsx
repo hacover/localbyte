@@ -111,10 +111,9 @@ export function MetricsPanel({
             <h4>CPU</h4>
             {metrics.cpu.status === 'available' && metrics.cpu.usage_percent !== null ? (
               <p>
-                {metrics.cpu.usage_percent.toFixed(1)}%
-                {metrics.cpu.logical_cores !== null
-                  ? ` (${metrics.cpu.logical_cores} logical cores)`
-                  : ''}
+                <span class="metric-value">{metrics.cpu.usage_percent.toFixed(1)}%</span>
+                {metrics.cpu.logical_cores !== null &&
+                  <span class="metric-detail">{metrics.cpu.logical_cores} logical cores</span>}
               </p>
             ) : (
               renderUnavailable(metrics.cpu.status, metrics.cpu.error)
@@ -128,8 +127,8 @@ export function MetricsPanel({
             metrics.memory.total_bytes !== null &&
             metrics.memory.total_bytes > 0 ? (
               <p>
-                {formatBytes(metrics.memory.used_bytes)} / {formatBytes(metrics.memory.total_bytes)} (
-                {formatRatioPercent(metrics.memory.used_bytes, metrics.memory.total_bytes)})
+                <span class="metric-value">{formatRatioPercent(metrics.memory.used_bytes, metrics.memory.total_bytes)}</span>
+                <span class="metric-detail">{formatBytes(metrics.memory.used_bytes)} / {formatBytes(metrics.memory.total_bytes)} used</span>
               </p>
             ) : (
               renderUnavailable(metrics.memory.status, metrics.memory.error)
