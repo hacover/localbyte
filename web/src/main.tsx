@@ -19,6 +19,7 @@ import {
 } from './api';
 import { ContainerControls } from './controls';
 import { subscribeEvents } from './events';
+import { MetricsPanel } from './metrics';
 import { SelectionControls } from './selection';
 
 interface SelectionDraft {
@@ -238,6 +239,11 @@ function NodeCard({
             Observed at {formatTimestamp(snapshot.observed_at)} · Container Start never starts
             inference. Container Stop first stops owned servers; containers are preserved.
           </p>
+          <MetricsPanel
+            metrics={snapshot.metrics}
+            stale={effectiveStale}
+            nodeStatus={effectiveStatus}
+          />
           {snapshot.projects.map(project => {
             const projectBlocked =
               nodeBlocked ||
@@ -366,23 +372,30 @@ function App() {
     const { nodeId, requestId } = trackedSubmission;
     const opId = activeSubOp.id;
     let alive = true;
-    const timer = setTimeout(async () => {
-      try {
-        const nextOp = await request<Operation>(nodeOperationPath(nodeId, opId));
-        if (!alive) return;
-        setTrackedSubmission(prev =>
-          prev && prev.requestId === requestId ? { ...prev, operation: nextOp } : prev,
-        );
-        if (!isOperationActive(nextOp.state)) {
-          void resync();
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void (async () => {
+        try {
+          const nextOp = await request<Operation>(nodeOperationPath(nodeId, opId));
+          if (!alive) return;
+          setTrackedSubmission(prev =>
+            prev && prev.requestId === requestId ? { ...prev, operation: nextOp } : prev,
+          );
+          if (!isOperationActive(nextOp.state)) {
+            void resync();
+          }
+        } catch {
+          // Keep operation state; SSE or next poll/resync will reconcile.
+        } finally {
+          inFlight = false;
         }
-      } catch {
-        // Keep operation state; SSE or next poll/resync will reconcile.
-      }
-    }, 1000);
+      })();
+    }, 1500);
     return () => {
       alive = false;
-      clearTimeout(timer);
+      clearInterval(timer);
     };
   }, [trackedSubmission?.nodeId, trackedSubmission?.requestId, activeSubOp?.id, activeSubOp?.state, resync]);
 

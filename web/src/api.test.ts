@@ -13,10 +13,12 @@ import {
   nodeRequestPath,
   type Snapshot,
   type Project,
+  type HostMetrics,
 } from './api';
 import { ContainerControls } from './controls';
 import { SelectionControls } from './selection';
 import { subscribeEvents } from './events';
+import { MetricsPanel, formatSampledAt } from './metrics';
 import { toChildArray, type VNode } from 'preact';
 
 test('switch posts selected IDs literally once, never executable or filesystem input', async () => {
@@ -264,4 +266,239 @@ test('subscribeEvents implements subscribe-then-fetch, handles boot_id/resync_re
   source.emit('snapshot_changed', { event: 'snapshot_changed', boot_id: 'b3', revision: 1, node_id: 'n1' });
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(resyncCount, 5);
+});
+
+function collectText(node: unknown): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join('');
+  if (typeof node === 'object' && 'props' in node) {
+    const vnode = node as VNode<Record<string, unknown>>;
+    return toChildArray(vnode.props.children as never).map(collectText).join('');
+  }
+  return '';
+}
+
+function collectNodes(node: unknown, out: VNode<Record<string, unknown>>[] = []) {
+  if (!node || typeof node !== 'object' || !('props' in node)) return out;
+  const vnode = node as VNode<Record<string, unknown>>;
+  out.push(vnode);
+  for (const child of toChildArray(vnode.props.children as never)) {
+    collectNodes(child, out);
+  }
+  return out;
+}
+
+test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID with % / GiB units and sample timestamp', () => {
+  const sampledAt = 1_700_000_000;
+  const gib = 1024 ** 3;
+  const mib = 1024 ** 2;
+  const metrics: HostMetrics = {
+    status: 'available',
+    sampled_at: sampledAt,
+    cpu: { status: 'available', usage_percent: 37.5, logical_cores: 16, error: null },
+    memory: { status: 'available', used_bytes: 8 * gib, total_bytes: 32 * gib, error: null },
+    gpus: {
+      status: 'available',
+      devices: [
+        {
+          uuid: 'GPU-1111',
+          index: 0,
+          name: 'RTX 4090',
+          status: 'available',
+          utilization_percent: 65,
+          vram_used_bytes: 12 * gib,
+          vram_total_bytes: 24 * gib,
+          error: null,
+        },
+        {
+          uuid: 'GPU-2222',
+          index: 1,
+          name: 'RTX 3090',
+          status: 'available',
+          utilization_percent: 10,
+          vram_used_bytes: 512 * mib,
+          vram_total_bytes: 24 * gib,
+          error: null,
+        },
+      ],
+      error: null,
+    },
+  };
+
+  const tree = MetricsPanel({ metrics, stale: false, nodeStatus: 'online' });
+  const text = collectText(tree);
+  const nodes = collectNodes(tree);
+  const gpuItems = nodes.filter(
+    n => typeof n.props.class === 'string' && n.props.class.split(' ').includes('gpu-item'),
+  );
+
+  assert.equal(gpuItems.length, 2);
+  assert.deepEqual(
+    gpuItems.map(n => n.key),
+    ['GPU-1111', 'GPU-2222'],
+  );
+  assert.match(text, /Workstation metrics/);
+  assert.ok(text.includes(formatSampledAt(sampledAt)));
+  assert.match(text, /37\.5%/);
+  assert.match(text, /16 logical cores/);
+  assert.match(text, /8\.0 GiB \/ 32\.0 GiB \(25\.0%\)/);
+  assert.match(text, /GPU 0: RTX 4090/);
+  assert.match(text, /UUID: GPU-1111/);
+  assert.match(text, /65%/);
+  assert.match(text, /12\.0 GiB \/ 24\.0 GiB \(50\.0%\)/);
+  assert.match(text, /GPU 1: RTX 3090/);
+  assert.match(text, /UUID: GPU-2222/);
+  assert.match(text, /10%/);
+  assert.match(text, /512\.0 MiB \/ 24\.0 GiB \(2\.1%\)/);
+  assert.doesNotMatch(text, /\bSTALE\b/);
+});
+
+test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 GiB for CPU warmup, missing NVML, and per-GPU failure', () => {
+  const warmupAndNoNvml: HostMetrics = {
+    status: 'unavailable',
+    sampled_at: null,
+    cpu: {
+      status: 'unavailable',
+      usage_percent: null,
+      logical_cores: 16,
+      error: 'warming up initial CPU sample',
+    },
+    memory: {
+      status: 'unavailable',
+      used_bytes: null,
+      total_bytes: null,
+      error: 'meminfo unreadable',
+    },
+    gpus: {
+      status: 'unsupported',
+      devices: [],
+      error: 'NVML library not found',
+    },
+  };
+
+  const treeA = MetricsPanel({ metrics: warmupAndNoNvml, stale: false, nodeStatus: 'online' });
+  const textA = collectText(treeA);
+  assert.match(textA, /not sampled yet/);
+  assert.match(textA, /Unavailable — warming up initial CPU sample/);
+  assert.match(textA, /Unavailable — meminfo unreadable/);
+  assert.match(textA, /Unsupported — NVML library not found/);
+  assert.doesNotMatch(textA, /0\.0%|0%|0\.0 GiB|0\.0 MiB|0 \/ 0/);
+
+  const perGpuFailure: HostMetrics = {
+    status: 'available',
+    sampled_at: 1_700_000_123,
+    cpu: { status: 'available', usage_percent: 12.3, logical_cores: 8, error: null },
+    memory: {
+      status: 'available',
+      used_bytes: 4 * 1024 ** 3,
+      total_bytes: 16 * 1024 ** 3,
+      error: null,
+    },
+    gpus: {
+      status: 'available',
+      devices: [
+        {
+          uuid: 'GPU-FAIL',
+          index: 0,
+          name: 'Tesla T4',
+          status: 'unavailable',
+          utilization_percent: null,
+          vram_used_bytes: null,
+          vram_total_bytes: null,
+          error: 'NVML device query failed',
+        },
+      ],
+      error: null,
+    },
+  };
+
+  const treeB = MetricsPanel({ metrics: perGpuFailure, stale: false, nodeStatus: 'online' });
+  const textB = collectText(treeB);
+  assert.match(textB, /GPU 0: Tesla T4/);
+  assert.match(textB, /Utilization: Unavailable/);
+  assert.match(textB, /VRAM: Unavailable/);
+  assert.match(textB, /NVML device query failed/);
+  assert.doesNotMatch(textB, /\b0\.0%\b|\b0%\b|0\.0 GiB|0\.0 MiB/);
+
+  const treeMissing = MetricsPanel({ metrics: undefined, stale: false, nodeStatus: 'online' });
+  const textMissing = collectText(treeMissing);
+  assert.match(textMissing, /Metrics unavailable/);
+  assert.match(textMissing, /not sampled yet/);
+  assert.doesNotMatch(textMissing, /0%|0\.0 GiB/);
+});
+
+test('MetricsPanel renders an explicit STALE indicator when a peer is disconnected or stale', () => {
+  const treeDisconnected = MetricsPanel({
+    metrics: undefined,
+    stale: false,
+    nodeStatus: 'offline',
+  });
+  const textDisconnected = collectText(treeDisconnected);
+  const badgesDisconnected = collectNodes(treeDisconnected).filter(
+    n => typeof n.props.class === 'string' && n.props.class.includes('badge-stale'),
+  );
+  assert.equal(badgesDisconnected.length, 1);
+  assert.equal(collectText(badgesDisconnected[0]), 'STALE');
+  assert.match(String(treeDisconnected.props.class), /metrics-stale/);
+  assert.match(textDisconnected, /STALE/);
+  assert.match(textDisconnected, /offline/);
+
+  const treeStale = MetricsPanel({
+    metrics: undefined,
+    stale: true,
+    nodeStatus: 'online',
+  });
+  const badgesStale = collectNodes(treeStale).filter(
+    n => typeof n.props.class === 'string' && n.props.class.includes('badge-stale'),
+  );
+  assert.equal(badgesStale.length, 1);
+  assert.equal(collectText(badgesStale[0]), 'STALE');
+  assert.match(String(treeStale.props.class), /metrics-stale/);
+  assert.match(collectText(treeStale), /STALE/);
+});
+
+test('subscribeEvents triggers resync on metrics_changed SSE events', async () => {
+  class FakeEventSource {
+    static latest: FakeEventSource | null = null;
+    listeners = new Map<string, Array<(e: { data?: string }) => void>>();
+
+    constructor(_url: string) {
+      FakeEventSource.latest = this;
+    }
+    addEventListener(type: string, listener: (e: { data?: string }) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(listener);
+      this.listeners.set(type, list);
+    }
+    emit(type: string, payload?: unknown) {
+      const event = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const listener of this.listeners.get(type) ?? []) {
+        listener(event);
+      }
+    }
+    close() {}
+  }
+
+  let resyncCount = 0;
+  const unsubscribe = subscribeEvents(
+    '/api/v1/events',
+    {
+      onResync: () => {
+        resyncCount++;
+      },
+    },
+    FakeEventSource as unknown as typeof EventSource,
+  );
+
+  assert.equal(resyncCount, 1);
+  FakeEventSource.latest!.emit('metrics_changed', {
+    event: 'metrics_changed',
+    boot_id: 'b1',
+    revision: 1,
+    node_id: 'n1',
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(resyncCount, 2);
+  unsubscribe();
 });

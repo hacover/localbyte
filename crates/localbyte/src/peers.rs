@@ -1039,6 +1039,7 @@ mod tests {
             boot_id: "boot-remote".into(),
             revision,
             observed_at: 1_700_000_000 + revision,
+            metrics: Default::default(),
             first: first.clone(),
             projects: Vec::<ProjectSnapshot>::new(),
             environments: vec![first],

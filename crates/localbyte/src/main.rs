@@ -2,6 +2,7 @@ use localbyte::{
     api::{self, Coordinator},
     docker::{Backend, Docker},
     events::EventBus,
+    metrics::{DEFAULT_SAMPLE_INTERVAL, MetricsSampler, NvmlCollector, SysinfoCollector},
     peers::{self, PeerRegistry},
     state::{self, StateStore},
     workstation::{Fleet, Workstation},
@@ -46,6 +47,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         events.clone(),
     );
     let _probe_task = peers.spawn_probe_loop();
+    let _metrics_sampler = MetricsSampler::spawn(
+        fleet.metrics_store(),
+        events.clone(),
+        fleet.node_id().to_owned(),
+        DEFAULT_SAMPLE_INTERVAL,
+        Box::new(SysinfoCollector::new()),
+        Box::new(NvmlCollector::new()),
+    );
     let _mdns = if !fleet.node.discovery_interfaces.is_empty() {
         Some(peers::start_mdns(
             peers.clone(),

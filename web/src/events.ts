@@ -9,6 +9,7 @@ const INVALIDATION_EVENTS = [
   'snapshot_changed',
   'operation_changed',
   'peer_changed',
+  'metrics_changed',
   'resync_required',
 ] as const;
 

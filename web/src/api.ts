@@ -41,6 +41,47 @@ export interface Project {
   operation: Operation | null;
 }
 
+export type MetricAvailability = 'available' | 'unavailable' | 'unsupported';
+
+export interface CpuMetrics {
+  status: MetricAvailability;
+  usage_percent: number | null;
+  logical_cores: number | null;
+  error?: string | null;
+}
+
+export interface MemoryMetrics {
+  status: MetricAvailability;
+  used_bytes: number | null;
+  total_bytes: number | null;
+  error?: string | null;
+}
+
+export interface GpuDeviceMetrics {
+  uuid: string;
+  index: number;
+  name: string;
+  status: MetricAvailability;
+  utilization_percent: number | null;
+  vram_used_bytes: number | null;
+  vram_total_bytes: number | null;
+  error?: string | null;
+}
+
+export interface GpuSectionMetrics {
+  status: MetricAvailability;
+  devices: GpuDeviceMetrics[];
+  error?: string | null;
+}
+
+export interface HostMetrics {
+  status: MetricAvailability;
+  sampled_at: number | null;
+  cpu: CpuMetrics;
+  memory: MemoryMetrics;
+  gpus: GpuSectionMetrics;
+}
+
 export interface LocalSnapshot {
   node: string;
   api_version?: string;
@@ -48,6 +89,7 @@ export interface LocalSnapshot {
   boot_id?: string;
   revision?: number;
   observed_at?: number;
+  metrics?: HostMetrics;
   projects: Project[];
   environments: Snapshot[];
 }

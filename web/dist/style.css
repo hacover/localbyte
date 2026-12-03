@@ -139,6 +139,89 @@ section {
   margin-top: 0.75rem;
 }
 
+.metrics-panel {
+  margin-top: 0.75rem;
+  padding: 1rem;
+}
+
+.metrics-stale {
+  border-color: #c97a16;
+  background: color-mix(in srgb, #c97a16 6%, transparent);
+}
+
+.metrics-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.metrics-header h3,
+.metric-card h4 {
+  margin: 0;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+}
+
+.metric-card {
+  border: 1px solid #8886;
+  border-radius: 0.4rem;
+  padding: 0.75rem;
+}
+
+.metric-card p {
+  margin: 0.4rem 0 0;
+}
+
+.metric-card-gpus {
+  grid-column: 1 / -1;
+}
+
+.metric-unavailable {
+  color: #c97a16;
+  font-weight: 500;
+}
+
+.gpu-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.gpu-item {
+  border: 1px solid #8885;
+  border-radius: 0.4rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.gpu-title {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.gpu-title .node-meta {
+  margin: 0;
+}
+
+.gpu-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 0.35rem;
+  font-size: 0.95rem;
+}
+
 .env-group {
   margin-top: 0.75rem;
 }

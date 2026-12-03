@@ -3,6 +3,7 @@ use crate::{
     config::{Config, Environment, Node},
     docker::Backend,
     events::EventBus,
+    metrics::{HostMetrics, MetricsStore},
     operations::{Manager, Operation, Selection, Snapshot, SubmitError},
     state::{self, DedupOutcome, DurableOperation, StateStore},
 };
@@ -161,6 +162,8 @@ pub struct LocalSnapshot {
     pub revision: u64,
     #[serde(default)]
     pub observed_at: u64,
+    #[serde(default)]
+    pub metrics: HostMetrics,
     // Retain the original single-environment fields for existing clients.
     #[serde(flatten)]
     pub first: Snapshot,
@@ -173,6 +176,7 @@ pub struct Fleet {
     projects: BTreeMap<String, (Project, Arc<ProjectGate>)>,
     store: Option<Arc<StateStore>>,
     events: Arc<EventBus>,
+    metrics: Arc<MetricsStore>,
     ephemeral_node_id: String,
     admission: Mutex<()>,
     operations: Mutex<VecDeque<Operation>>,
@@ -223,6 +227,7 @@ impl Fleet {
             projects,
             store,
             events,
+            metrics: MetricsStore::new(),
             ephemeral_node_id: Uuid::new_v4().to_string(),
             admission: Mutex::new(()),
             operations: Mutex::new(VecDeque::new()),
@@ -246,6 +251,7 @@ impl Fleet {
             environments: BTreeMap::from([(e.id.clone(), m)]),
             store: None,
             events: EventBus::new(Uuid::new_v4().to_string()),
+            metrics: MetricsStore::new(),
             ephemeral_node_id: Uuid::new_v4().to_string(),
             admission: Mutex::new(()),
             operations: Mutex::new(VecDeque::new()),
@@ -260,6 +266,9 @@ impl Fleet {
     }
     pub fn events(&self) -> &Arc<EventBus> {
         &self.events
+    }
+    pub fn metrics_store(&self) -> Arc<MetricsStore> {
+        self.metrics.clone()
     }
     pub fn snapshot(&self) -> LocalSnapshot {
         let environments: Vec<_> = self.environments.values().map(|m| m.snapshot()).collect();
@@ -293,6 +302,7 @@ impl Fleet {
             boot_id: self.events.boot_id().to_owned(),
             revision: self.events.revision(),
             observed_at: state::unix_secs(),
+            metrics: self.metrics.current(),
             first: environments[0].clone(),
             projects,
             environments,
@@ -610,5 +620,10 @@ mod tests {
         assert_eq!(decoded.environments.len(), 1);
         assert_eq!(decoded.projects.len(), 1);
         assert_eq!(decoded.first.environment, "llama-main");
+        assert_eq!(decoded.metrics, HostMetrics::default());
+        assert_eq!(
+            decoded.metrics.status,
+            crate::metrics::MetricAvailability::Unavailable
+        );
     }
 }

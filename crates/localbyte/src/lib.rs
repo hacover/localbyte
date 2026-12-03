@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod docker;
 pub mod events;
+pub mod metrics;
 pub mod models;
 pub mod operations;
 pub mod peers;

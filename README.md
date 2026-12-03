@@ -1,16 +1,18 @@
 # localbyte
 
 Linux workstation daemon with an embedded TypeScript/Preact UI and an
-in-container Rust supervisor. **Slice 5:** discover peers on the same subnet
-via opt-in mDNS, aggregate local and peer snapshots over SSE, deduplicate
-commands with durable operation records, route commands one hop to owning
-nodes, and manage multiple configured Compose projects/environments,
-versions, and local GGUF models. Host metrics and systemd packaging remain
-later slices. See [roadmap](docs/03.roadmap.md),
+in-container Rust supervisor. **Slice 6:** discover peers on the same subnet
+via opt-in mDNS, aggregate local and peer snapshots with whole-workstation
+CPU/RAM (`sysinfo`) and NVIDIA per-GPU (`nvml-wrapper`, keyed by UUID) metrics
+over SSE, deduplicate commands with durable operation records, route commands one
+hop to owning nodes, and manage multiple configured Compose
+projects/environments, versions, and local GGUF models. User-systemd packaging
+remains Slice 7. See [roadmap](docs/03.roadmap.md),
 [Slice 2 evidence](docs/05.slice2-validation.md),
 [Slice 3 limits](docs/08.slice3-validation.md),
-[Slice 4 validation](docs/09.slice4-validation.md), and
-[Slice 5 validation](docs/10.slice5-validation.md).
+[Slice 4 validation](docs/09.slice4-validation.md),
+[Slice 5 validation](docs/10.slice5-validation.md), and
+[Slice 6 validation](docs/11.slice6-validation.md).
 
 ## Run the local model dashboard
 
@@ -174,10 +176,23 @@ All operations within one project conservatively conflict, including sibling
 environments/services; unrelated projects can progress concurrently. Acquisition
 is project-first then environment-ID order, nonwaiting, with no command queue.
 Snapshot includes `api_version`, `node_id`, `boot_id`, `revision`,
-`observed_at`, `projects` and `environments` arrays with explicit
+`observed_at`, `metrics`, `projects` and `environments` arrays with explicit
 project/service identity and independent container/server state. Original
 top-level environment fields remain as a compatibility view of the first
-environment in ID order; new clients must use the arrays.
+environment in ID order; new clients must use the arrays. The `metrics` object
+(`HostMetrics`) reports `status` (`available`, `unavailable`, or
+`unsupported`), `sampled_at` (Unix seconds, or `null` before the first sample),
+`cpu` (`status`, `usage_percent`, `logical_cores`, optional `error`), `memory`
+(`status`, `used_bytes`, `total_bytes`, optional `error`), and `gpus` (`status`,
+per-device entries keyed by NVML `uuid` with `index`, `name`, `status`,
+`utilization_percent`, `vram_used_bytes`, `vram_total_bytes`, and optional
+`error`). An independent 2-second sampler OS thread (`localbyte-metrics`)
+collects host CPU/RAM via `sysinfo` (returning `unavailable` during the initial
+CPU warmup rather than zero) and NVIDIA GPU metrics via `nvml-wrapper`,
+isolates collector panics with `catch_unwind`, and publishes `metrics_changed`
+SSE events. Missing NVML or GPU telemetry reports `unsupported`/`unavailable`
+explicitly—never zero—and never blocks workload management, which keeps its
+separate fail-closed `nvidia-smi` GPU compute preflight.
 Snapshot includes versions,
 model IDs/paths/shard lists, requested selection and confirmed-ready active
 selection. Model IDs are stable SHA-256 hashes of relative paths, not editable
@@ -204,13 +219,14 @@ queued commands. The existing llama inference endpoint has its own independent
 security/CORS settings, which localbyte does not change or proxy.
 
 `GET /api/v1/events` streams SSE invalidations (`snapshot_changed`,
-`operation_changed`, `peer_changed`, `resync_required`) with a 32-subscriber
-limit, 64-event buffer, and 15-second keep-alive. The UI subscribes first,
-resyncs `/api/v1/nodes` and `/api/v1/nodes/{node}/snapshot` on events or
-reconnect, falls back to 10-second polling only while SSE is disconnected,
+`operation_changed`, `peer_changed`, `metrics_changed`, `resync_required`) with
+a 32-subscriber limit, 64-event buffer, and 15-second keep-alive. The UI
+subscribes first, resyncs `/api/v1/nodes` and `/api/v1/nodes/{node}/snapshot` on
+events or reconnect, falls back to 10-second polling only while SSE is
+disconnected, displays per-node CPU/RAM/GPU cards with explicit `Unavailable` /
+`Unsupported` labels (never zero) and `STALE` badges when disconnected or stale,
 offers manual `Check outcome` reconciliation via `/requests/{request_id}` on
-uncertain errors, and never retries mutations. Host metrics and systemd
-packaging remain later slices.
+uncertain errors, and never retries mutations. Systemd packaging remains Slice 7.
 
 ## Frontend development and verification
 
