@@ -172,11 +172,14 @@ section {
 
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  /* At most two equal CPU/RAM columns; wrap without viewport assumptions. */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(14rem, calc(50% - 0.375rem))), 1fr));
   gap: 0.75rem;
 }
 
 .metric-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   border: 1px solid #8886;
   border-radius: 0.4rem;
   padding: 0.75rem;
@@ -193,6 +196,58 @@ section {
 }
 
 .metric-detail { display: block; font-size: 0.85rem; }
+
+.metrics-legend {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.metrics-legend-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  margin-top: 0.25rem;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  margin-right: 0.35rem;
+  border-radius: 0.15rem;
+  background: #75b9ff;
+}
+
+.legend-swatch-memory { background: #5edbc2; }
+
+.usage-meter {
+  display: block;
+  height: 0.85rem;
+  margin: 0.5rem 0;
+  overflow: hidden;
+  border: 1px solid #8799ad;
+  border-radius: 0.25rem;
+  background: #152131;
+}
+
+.usage-meter-fill {
+  display: block;
+  height: 100%;
+  background: #75b9ff;
+}
+
+.usage-meter-memory .usage-meter-fill { background: #5edbc2; }
+
+/* Stale bars remain last-known values, never live activity indicators. */
+.metrics-stale .usage-meter-fill {
+  background-image: repeating-linear-gradient(135deg, transparent 0 5px, #15213155 5px 8px);
+}
+
+@media (forced-colors: active) {
+  .usage-meter { border-color: CanvasText; background: Canvas; }
+  .usage-meter-fill, .usage-meter-memory .usage-meter-fill { background: Highlight; }
+}
 
 .metric-card-gpus {
   grid-column: 1 / -1;
@@ -230,9 +285,9 @@ section {
 }
 
 .gpu-stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  gap: 0.5rem 1rem;
   margin-top: 0.35rem;
   font-size: 0.95rem;
   font-variant-numeric: tabular-nums;

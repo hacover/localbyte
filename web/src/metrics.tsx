@@ -31,6 +31,32 @@ function formatRatioPercent(used: number, total: number): string {
   return `${((used / total) * 100).toFixed(1)}%`;
 }
 
+function validPercent(value: number | null): value is number {
+  return value !== null && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function validMemory(used: number | null, total: number | null): boolean {
+  return used !== null && total !== null && Number.isFinite(used) &&
+    Number.isFinite(total) && used >= 0 && total > 0 && used <= total;
+}
+
+/** A fixed-scale, read-only meter. No animation or invented samples between updates. */
+function renderMeter(label: string, percent: number, memory: boolean, stale: boolean) {
+  return (
+    <span
+      class={`usage-meter${memory ? ' usage-meter-memory' : ''}`}
+      role="meter"
+      aria-label={`${label}${stale ? ' (cached, stale)' : ' (latest sample)'}`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      aria-valuetext={`${percent.toFixed(1)}% ${memory ? 'used' : 'busy'}${stale ? ', stale cached sample' : ''}`}
+    >
+      <span class="usage-meter-fill" style={{ width: `${percent}%` }} />
+    </span>
+  );
+}
+
 function renderUnavailable(status: MetricAvailability, error?: string | null) {
   return (
     <p class="metric-unavailable">
@@ -40,13 +66,11 @@ function renderUnavailable(status: MetricAvailability, error?: string | null) {
   );
 }
 
-function renderGpuItem(gpu: GpuDeviceMetrics) {
-  const utilValid = gpu.utilization_percent !== null;
+function renderGpuItem(gpu: GpuDeviceMetrics, stale: boolean) {
+  const utilValid = gpu.status === 'available' && validPercent(gpu.utilization_percent);
   const utilText = utilValid ? `${gpu.utilization_percent}%` : availabilityLabel(gpu.status);
-  const vramValid =
-    gpu.vram_used_bytes !== null &&
-    gpu.vram_total_bytes !== null &&
-    gpu.vram_total_bytes > 0;
+  const vramValid = gpu.status === 'available' &&
+    validMemory(gpu.vram_used_bytes, gpu.vram_total_bytes);
   const vramText = vramValid
     ? `${formatBytes(gpu.vram_used_bytes!)} / ${formatBytes(gpu.vram_total_bytes!)} (${formatRatioPercent(gpu.vram_used_bytes!, gpu.vram_total_bytes!)})`
     : availabilityLabel(gpu.status);
@@ -60,16 +84,16 @@ function renderGpuItem(gpu: GpuDeviceMetrics) {
         <span class="node-meta">UUID: {gpu.uuid}</span>
       </div>
       <div class="gpu-stats">
-        <span>
-          Utilization:{' '}
-          <span class={utilValid ? undefined : 'metric-unavailable'}>
-            {utilText}
-          </span>
-        </span>
-        <span>
-          VRAM:{' '}
+        <div>
+          <span>Utilization: </span>
+          <span class={utilValid ? undefined : 'metric-unavailable'}>{utilText}</span>
+          {utilValid && renderMeter(`GPU ${gpu.index} (${gpu.uuid}) utilization`, gpu.utilization_percent!, false, stale)}
+        </div>
+        <div>
+          <span>VRAM: </span>
           <span class={vramValid ? undefined : 'metric-unavailable'}>{vramText}</span>
-        </span>
+          {vramValid && renderMeter(`GPU ${gpu.index} (${gpu.uuid}) VRAM`, 100 * gpu.vram_used_bytes! / gpu.vram_total_bytes!, true, stale)}
+        </div>
       </div>
       {gpu.error && <p class="metric-unavailable">{gpu.error}</p>}
     </li>
@@ -103,15 +127,26 @@ export function MetricsPanel({
         )}
       </header>
 
+      {metrics && (
+        <p class="metrics-legend">
+          {isStale ? 'Cached sample' : 'Latest sample'} · Bars: 0–100% (empty to full). Not health scores or history.
+          <span class="metrics-legend-keys">
+            <span><i class="legend-swatch" aria-hidden="true" />Compute busy</span>
+            <span><i class="legend-swatch legend-swatch-memory" aria-hidden="true" />Memory used</span>
+          </span>
+        </p>
+      )}
+
       {!metrics ? (
         <p class="metric-unavailable">Metrics unavailable</p>
       ) : (
         <div class="metrics-grid">
           <div class="metric-card">
             <h4>CPU</h4>
-            {metrics.cpu.status === 'available' && metrics.cpu.usage_percent !== null ? (
+            {metrics.cpu.status === 'available' && validPercent(metrics.cpu.usage_percent) ? (
               <p>
                 <span class="metric-value">{metrics.cpu.usage_percent.toFixed(1)}%</span>
+                {renderMeter('CPU utilization', metrics.cpu.usage_percent, false, isStale)}
                 {metrics.cpu.logical_cores !== null &&
                   <span class="metric-detail">{metrics.cpu.logical_cores} logical cores</span>}
               </p>
@@ -123,12 +158,11 @@ export function MetricsPanel({
           <div class="metric-card">
             <h4>RAM</h4>
             {metrics.memory.status === 'available' &&
-            metrics.memory.used_bytes !== null &&
-            metrics.memory.total_bytes !== null &&
-            metrics.memory.total_bytes > 0 ? (
+            validMemory(metrics.memory.used_bytes, metrics.memory.total_bytes) ? (
               <p>
-                <span class="metric-value">{formatRatioPercent(metrics.memory.used_bytes, metrics.memory.total_bytes)}</span>
-                <span class="metric-detail">{formatBytes(metrics.memory.used_bytes)} / {formatBytes(metrics.memory.total_bytes)} used</span>
+                <span class="metric-value">{formatRatioPercent(metrics.memory.used_bytes!, metrics.memory.total_bytes!)}</span>
+                {renderMeter('RAM', 100 * metrics.memory.used_bytes! / metrics.memory.total_bytes!, true, isStale)}
+                <span class="metric-detail">{formatBytes(metrics.memory.used_bytes!)} / {formatBytes(metrics.memory.total_bytes!)} used</span>
               </p>
             ) : (
               renderUnavailable(metrics.memory.status, metrics.memory.error)
@@ -142,7 +176,7 @@ export function MetricsPanel({
             ) : metrics.gpus.devices.length === 0 ? (
               <p class="hint">No NVIDIA GPUs detected</p>
             ) : (
-              <ul class="gpu-list">{metrics.gpus.devices.map(renderGpuItem)}</ul>
+              <ul class="gpu-list">{metrics.gpus.devices.map(gpu => renderGpuItem(gpu, isStale))}</ul>
             )}
           </div>
         </div>

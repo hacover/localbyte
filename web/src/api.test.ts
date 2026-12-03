@@ -359,6 +359,21 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
   assert.match(text, /10%/);
   assert.match(text, /512\.0 MiB \/ 24\.0 GiB \(2\.1%\)/);
   assert.doesNotMatch(text, /\bSTALE\b/);
+  assert.match(text, /Latest sample · Bars: 0–100%/);
+  const meters = nodes.filter(n => n.props.role === 'meter');
+  assert.equal(meters.length, 6);
+  assert.deepEqual(meters.map(n => n.props['aria-valuenow']), [37.5, 25, 65, 50, 10, 100 * 512 * mib / (24 * gib)]);
+  for (const meter of meters) {
+    assert.equal(meter.props['aria-valuemin'], 0);
+    assert.equal(meter.props['aria-valuemax'], 100);
+    assert.match(String(meter.props['aria-label']), /latest sample/);
+    assert.match(String(meter.props['aria-valuetext']), /% (busy|used)/);
+    assert.equal(meter.props.tabIndex, undefined); // Read-only, not a keyboard control.
+    const fill = collectNodes(meter).find(n => n.props.class === 'usage-meter-fill')!;
+    assert.deepEqual(fill.props.style, { width: `${meter.props['aria-valuenow']}%` });
+  }
+  assert.match(String(meters[2].props['aria-label']), /GPU-1111/);
+  assert.match(String(meters[4].props['aria-label']), /GPU-2222/);
 });
 
 test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 GiB for CPU warmup, missing NVML, and per-GPU failure', () => {
@@ -390,7 +405,8 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   assert.match(textA, /Unavailable — warming up initial CPU sample/);
   assert.match(textA, /Unavailable — meminfo unreadable/);
   assert.match(textA, /Unsupported — NVML library not found/);
-  assert.doesNotMatch(textA, /0\.0%|0%|0\.0 GiB|0\.0 MiB|0 \/ 0/);
+  assert.doesNotMatch(textA, /(?<![\d.])0(?:\.0)?%|0\.0 GiB|0\.0 MiB|0 \/ 0/);
+  assert.equal(collectNodes(treeA).filter(n => n.props.role === 'meter').length, 0);
 
   const perGpuFailure: HostMetrics = {
     status: 'available',
@@ -426,6 +442,7 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   assert.match(textB, /Utilization: Unavailable/);
   assert.match(textB, /VRAM: Unavailable/);
   assert.match(textB, /NVML device query failed/);
+  assert.equal(collectNodes(treeB).filter(n => n.props.role === 'meter').length, 2);
   assert.doesNotMatch(textB, /(?<![\d.])0(?:\.0)?%|(?<![\d.])0\.0 (?:GiB|MiB)/);
 
   const treeMissing = MetricsPanel({ metrics: undefined, stale: false, nodeStatus: 'online' });
@@ -433,6 +450,50 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   assert.match(textMissing, /Metrics unavailable/);
   assert.match(textMissing, /not sampled yet/);
   assert.doesNotMatch(textMissing, /0%|0\.0 GiB/);
+});
+
+test('MetricsPanel meters retain cached values when stale and never turn invalid samples into zero', () => {
+  const metrics: HostMetrics = {
+    status: 'available', sampled_at: 1_700_000_000,
+    cpu: { status: 'available', usage_percent: 0, logical_cores: 8, error: null },
+    memory: { status: 'available', used_bytes: 10, total_bytes: 10, error: null },
+    gpus: {
+      status: 'available', error: null, devices: [{
+        uuid: 'GPU-partial', index: 0, name: 'Partial', status: 'available',
+        utilization_percent: null, vram_used_bytes: 5, vram_total_bytes: 10, error: 'utilization unavailable',
+      }],
+    },
+  };
+  for (const state of [{ stale: true, nodeStatus: 'online' as const }, { stale: false, nodeStatus: 'offline' as const }]) {
+    const tree = MetricsPanel({ metrics, ...state });
+    const meters = collectNodes(tree).filter(n => n.props.role === 'meter');
+    assert.deepEqual(meters.map(n => n.props['aria-valuenow']), [0, 100, 50]);
+    assert.match(collectText(tree), /Cached sample/);
+    assert.match(collectText(tree), /STALE/);
+    assert.match(collectText(tree), /Utilization: Unavailable/);
+    for (const meter of meters) {
+      assert.match(String(meter.props['aria-label']), /cached, stale/);
+      assert.match(String(meter.props['aria-valuetext']), /stale cached sample/);
+    }
+  }
+  for (const invalid of [NaN, Infinity, -1, 101]) {
+    const tree = MetricsPanel({
+      metrics: { ...metrics,
+        cpu: { ...metrics.cpu, usage_percent: invalid },
+        memory: { ...metrics.memory, total_bytes: 0 },
+        gpus: { ...metrics.gpus, devices: [{ ...metrics.gpus.devices[0], utilization_percent: invalid, vram_used_bytes: 11 }] },
+      }, stale: false, nodeStatus: 'online',
+    });
+    assert.equal(collectNodes(tree).filter(n => n.props.role === 'meter').length, 0);
+    assert.doesNotMatch(collectText(tree), /NaN|Infinity/);
+  }
+  const unavailable = MetricsPanel({
+    metrics: { ...metrics, cpu: { ...metrics.cpu, status: 'unavailable' },
+      memory: { ...metrics.memory, status: 'unsupported' },
+      gpus: { ...metrics.gpus, devices: [{ ...metrics.gpus.devices[0], status: 'unavailable', utilization_percent: 50 }] },
+    }, stale: false, nodeStatus: 'online',
+  });
+  assert.equal(collectNodes(unavailable).filter(n => n.props.role === 'meter').length, 0);
 });
 
 test('MetricsPanel renders an explicit STALE indicator when a peer is disconnected or stale', () => {
