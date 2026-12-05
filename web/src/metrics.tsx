@@ -6,6 +6,8 @@ import type {
 } from './api';
 
 import { expired, timestampMs } from './freshness';
+import { validMemory, validPercent, type HistorySample } from './history';
+import { resourceChart } from './chart';
 
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
@@ -31,15 +33,6 @@ function availabilityLabel(status: MetricAvailability): string {
 
 function formatRatioPercent(used: number, total: number): string {
   return `${((used / total) * 100).toFixed(1)}%`;
-}
-
-function validPercent(value: number | null): value is number {
-  return value !== null && Number.isFinite(value) && value >= 0 && value <= 100;
-}
-
-function validMemory(used: number | null, total: number | null): boolean {
-  return used !== null && total !== null && Number.isFinite(used) &&
-    Number.isFinite(total) && used >= 0 && total > 0 && used <= total;
 }
 
 /** A fixed-scale, read-only meter. No animation or invented samples between updates. */
@@ -68,7 +61,7 @@ function renderUnavailable(status: MetricAvailability, error?: string | null) {
   );
 }
 
-function renderGpuItem(gpu: GpuDeviceMetrics, stale: boolean) {
+function renderGpuItem(gpu: GpuDeviceMetrics, stale: boolean, samples: HistorySample[], now: number) {
   const utilValid = gpu.status === 'available' && validPercent(gpu.utilization_percent);
   const utilText = utilValid ? `${gpu.utilization_percent}%` : availabilityLabel(gpu.status);
   const vramValid = gpu.status === 'available' &&
@@ -83,18 +76,20 @@ function renderGpuItem(gpu: GpuDeviceMetrics, stale: boolean) {
         <strong>
           GPU {gpu.index}: {gpu.name}
         </strong>
-        <span class="node-meta">UUID: {gpu.uuid}</span>
+
       </div>
       <div class="gpu-stats">
         <div>
           <span>Utilization: </span>
           <span class={utilValid ? undefined : 'metric-unavailable'}>{utilText}</span>
           {utilValid && renderMeter(`GPU ${gpu.index} (${gpu.uuid}) utilization`, gpu.utilization_percent!, false, stale)}
+          {resourceChart(`GPU ${gpu.index} (${gpu.uuid}) utilization`, samples, s => s.gpus[gpu.uuid]?.utilization ?? null, now)}
         </div>
         <div>
           <span>VRAM: </span>
           <span class={vramValid ? undefined : 'metric-unavailable'}>{vramText}</span>
           {vramValid && renderMeter(`GPU ${gpu.index} (${gpu.uuid}) VRAM`, 100 * gpu.vram_used_bytes! / gpu.vram_total_bytes!, true, stale)}
+          {resourceChart(`GPU ${gpu.index} (${gpu.uuid}) VRAM`, samples, s => s.gpus[gpu.uuid]?.memory ?? null, now, formatBytes)}
         </div>
       </div>
       {gpu.error && <p class="metric-unavailable">{gpu.error}</p>}
@@ -108,11 +103,13 @@ export function MetricsPanel({
   stale,
   nodeStatus,
   now = Date.now(),
+  samples = [],
 }: {
   metrics?: HostMetrics | null;
   stale: boolean;
   nodeStatus: PeerStatus;
   now?: number;
+  samples?: HistorySample[];
 }) {
   const isStale = stale || nodeStatus !== 'online' || expired(metrics?.sampled_at, now);
 
@@ -120,7 +117,7 @@ export function MetricsPanel({
     <section class={`metrics-panel${isStale ? ' metrics-stale' : ''}`}>
       <header class="metrics-header">
         <div>
-          <h3>Workstation metrics</h3>
+          <h3>Host resources — all processes on this node</h3>
           <p class="node-meta">Sampled: {formatSampledAt(metrics?.sampled_at)}
             {timestampMs(metrics?.sampled_at) !== undefined && ` (${Math.max(0, Math.floor((now - timestampMs(metrics?.sampled_at)!) / 1000))}s ago; 30s deadline)`}
           </p>
@@ -135,7 +132,6 @@ export function MetricsPanel({
 
       {metrics && (
         <p class="metrics-legend">
-          {isStale ? 'Cached sample' : 'Latest sample'} · Bars: 0–100% (empty to full). Not health scores or history.
           <span class="metrics-legend-keys">
             <span><i class="legend-swatch" aria-hidden="true" />Compute busy</span>
             <span><i class="legend-swatch legend-swatch-memory" aria-hidden="true" />Memory used</span>
@@ -153,12 +149,12 @@ export function MetricsPanel({
               <p>
                 <span class="metric-value">{metrics.cpu.usage_percent.toFixed(1)}%</span>
                 {renderMeter('CPU utilization', metrics.cpu.usage_percent, false, isStale)}
-                {metrics.cpu.logical_cores !== null &&
-                  <span class="metric-detail">{metrics.cpu.logical_cores} logical cores</span>}
+
               </p>
             ) : (
               renderUnavailable(metrics.cpu.status, metrics.cpu.error)
             )}
+            {resourceChart('CPU utilization', samples, s => s.cpu, now)}
           </div>
 
           <div class="metric-card">
@@ -173,6 +169,7 @@ export function MetricsPanel({
             ) : (
               renderUnavailable(metrics.memory.status, metrics.memory.error)
             )}
+            {resourceChart('RAM', samples, s => s.ram, now, formatBytes)}
           </div>
 
           <div class="metric-card metric-card-gpus">
@@ -182,11 +179,15 @@ export function MetricsPanel({
             ) : metrics.gpus.devices.length === 0 ? (
               <p class="hint">No NVIDIA GPUs detected</p>
             ) : (
-              <ul class="gpu-list">{metrics.gpus.devices.map(gpu => renderGpuItem(gpu, isStale))}</ul>
+              <ul class="gpu-list">{metrics.gpus.devices.map(gpu => renderGpuItem(gpu, isStale, samples, now))}</ul>
             )}
           </div>
         </div>
       )}
+      {metrics && <details class="resource-details"><summary>Resource details</summary>
+        <p>Collector: {metrics.status} · CPU: {metrics.cpu.logical_cores ?? 'unknown'} logical cores</p>
+        {metrics.gpus.devices.map(gpu => <p key={gpu.uuid}>GPU {gpu.index}: {gpu.name} · UUID {gpu.uuid}</p>)}
+      </details>}
     </section>
   );
 }

@@ -27,7 +27,7 @@ export interface Snapshot {
     pid: number | null;
     generation: number;
     diagnostics: string;
-    launch: { model: string; version: string } | null;
+    launch: { model: string; version: string; args?: string[] } | null;
   } | null;
   operation: Operation | null;
 }

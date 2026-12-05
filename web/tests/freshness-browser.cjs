@@ -12,7 +12,7 @@ const server = http.createServer((req,res) => {
  if (req.url.startsWith('/api/')) {
   res.setHeader('Content-Type','application/json');
   if (req.url === '/api/v1/nodes') { if (failInventory) {res.writeHead(503);res.end(JSON.stringify({error:'mock inventory unavailable'}));} else res.end(JSON.stringify({local_node_id:'a',boot_id:'b',revision:1,nodes:['a','b'].map(summary)})); return; }
-  if (/\/requests\//.test(req.url)) {outcomeGets++;res.end(JSON.stringify({operation:null}));return;}
+  if (/\/requests\//.test(req.url)) {assert.ok(req.url.startsWith('/api/v1/nodes/a/requests/'));outcomeGets++;res.end(JSON.stringify({operation:null}));return;}
   const id = req.url.split('/')[4];
   if (id === 'b' && failB) {res.writeHead(503);res.end(JSON.stringify({error:'mock b snapshot unavailable'}));return;}
   res.end(JSON.stringify(snapshot(id))); return;
@@ -38,14 +38,15 @@ const server = http.createServer((req,res) => {
   await page.clock.install();
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   const commands = page.locator('.node-card button');
-  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===12);
-  assert.match(await page.locator('.topbar').innerText(),/transport connected/);
+  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
+  assert.match(await page.locator('.topbar').innerText(),/SSE connected/);
   const initialValues = await page.locator('[role=meter]').evaluateAll(es=>es.map(e=>e.getAttribute('aria-valuenow')));
+  assert.ok(await page.locator('.resource-chart svg[role=img]').count()>0,'accessible resource charts present');
   // Actual isolated browser offline test, SSE may still look connected.
   await context.setOffline(true);
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await page.waitForFunction(()=>document.body.innerText.includes('STALE / unverified inventory'));
-  assert.equal(await commands.count(),12);
+  await page.waitForFunction(()=>document.body.innerText.includes('STALE — commands disabled'));
+  assert.equal(await commands.count(),6);
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),0);
   assert.deepEqual(await page.locator('[role=meter]').evaluateAll(es=>es.map(e=>e.getAttribute('aria-valuenow'))),initialValues);
   assert.equal(await page.locator('[role=meter]').evaluateAll(es=>es.every(e=>e.getAttribute('aria-label').includes('cached, stale'))),true);
@@ -55,17 +56,23 @@ const server = http.createServer((req,res) => {
   assert.equal(posts,0);
   await context.setOffline(false);
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===12);
+  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   assert.equal(posts,0);
   // Snapshot-only failure: a remains actionable, b retains data and blocks.
   failB = true;
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('.node-chip[data-node-id="b"] .node-indicator-unverified') !== null);
+  const cachedChip = page.locator('.node-chip[data-node-id="b"]');
+  assert.equal(await cachedChip.locator('.fleet-server-ready').count(), 0);
+  assert.match(await cachedChip.locator('.fleet-environment').first().innerText(), /Container: .*\(cached\).*llama.cpp server: .*\(cached\).*Model: .*\(cached\).*Context \(launch\): .*\(cached\)/s);
+  assert.equal(await page.locator('.node-card button:not(:disabled)').count(),6);
+  await page.locator('.node-chip[data-node-id="b"]').click();
   await page.waitForFunction(()=>document.body.innerText.includes('mock b snapshot unavailable'));
-  assert.equal(await page.locator('.node-card').nth(0).locator('button:not(:disabled)').count(),6);
-  assert.equal(await page.locator('.node-card').nth(1).locator('button:not(:disabled)').count(),0);
+  assert.equal(await page.locator('.node-card button:not(:disabled)').count(),0);
   failB = false;
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===12);
+  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
+  await page.locator('.node-chip[data-node-id="a"]').click();
   // Create only a mock uncertain outcome, then fail inventory. Status recovery
   // must not erase original request tracking or auto-replay the mock command.
   await commands.first().click();
@@ -75,19 +82,20 @@ const server = http.createServer((req,res) => {
   failInventory = true;
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
   await page.waitForFunction(()=>document.body.innerText.includes('mock inventory unavailable'));
+  await page.locator('.node-chip[data-node-id="b"]').click();
   await page.getByRole('button',{name:'Check outcome',exact:true}).click();
   await page.waitForFunction(()=>!document.body.innerText.includes('Outcome uncertain — do not re-send'));
   assert.equal(outcomeGets,1);
-  assert.equal(await page.locator('.submission-banner code').first().innerText(),requestId);
+  assert.equal(await page.locator('.submission-banner code').first().textContent(),requestId);
   assert.equal(posts,1);
   failInventory = false;
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===12);
+  await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   // Advance only the browser clock. No transport event can extend observation age.
   await page.clock.setSystemTime(new Date(Date.now()+31_000));
   await page.clock.runFor(1000);
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),0);
-  assert.match(await page.locator('.topbar').innerText(),/transport connected/);
+  assert.match(await page.locator('.topbar').innerText(),/SSE connected/);
   await page.locator('.node-card button').first().evaluate(e=>{e.disabled=false;e.click();});
   await page.waitForTimeout(50);
   assert.equal(posts,1);

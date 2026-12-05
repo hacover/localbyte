@@ -32,7 +32,7 @@ test('switch posts selected IDs literally once, never executable or filesystem i
   }, selection);
   assert.equal(calls, 1);
 });
-test('selectors explain runtime presets separately from models, use IDs and disable while busy', () => {
+test('selectors label runtime presets and models, use IDs and disable while busy', () => {
   const snapshot = { versions: ['a', 'b'], models: [{ id: 'opaque', path: 'split-00001-of-00002.gguf', files: ['one', 'two'], size: 2 }] } as Snapshot;
   let selected = '';
   for (const busy of [false, true]) {
@@ -45,12 +45,12 @@ test('selectors explain runtime presets separately from models, use IDs and disa
     }
     walk(tree);
     assert.match(collectText(tree), /Runtime preset/);
-    assert.match(collectText(tree), /executable, arguments, working directory and environment/);
-    assert.match(collectText(tree), /not a software version/);
-    assert.match(collectText(tree), /Changes apply only when you start \/ switch/);
+    assert.doesNotMatch(collectText(tree), /Launch configuration|not a software version|Selected for next launch|Selected model:/);
     const selects = nodes.filter(n => n.type === 'select');
     assert.equal(selects.length, 2);
     assert.ok(selects.every(n => n.props.disabled === busy));
+    assert.deepEqual(selects.map(n => n.props['aria-label']), ['Runtime preset', 'Model']);
+    assert.equal(selects[1].props.title, 'split-00001-of-00002.gguf');
     assert.equal(selects[0].props.value, 'b');
     assert.equal(selects[1].props.value, 'opaque');
     assert.ok(nodes.some(n => n.type === 'option' && n.props.value === 'opaque'));
@@ -80,14 +80,36 @@ test('container controls identify project/service, encode IDs, disable conflicts
     const buttons = toChildArray(tree.props.children) as VNode<Record<string, unknown>>[];
     assert.equal(buttons.length, 2);
     assert.ok(buttons.every(b => b.props.disabled === true));
-    const label = toChildArray(buttons[0].props.children as never).join('');
-    assert.match(label, /project one/);
-    if (service) assert.match(label, /service-a/);
-    (buttons[1].props.onClick as () => void)();
+    assert.match(String(tree.props['aria-label']), /project one/);
+    if (service) assert.match(String(tree.props['aria-label']), /service-a/);
+    const previousWindow = globalThis.window;
+    const prompts: string[] = [];
+    globalThis.window = { confirm: (message: string) => { prompts.push(message); return true; } } as unknown as Window & typeof globalThis;
+    try { (buttons[1].props.onClick as () => void)(); } finally { globalThis.window = previousWindow; }
+    if (!service) assert.match(prompts[0], /Stop ALL Compose services in project one/);
+    else assert.deepEqual(prompts, []);
     assert.equal(path, controlPath('one', 'stop', service));
     await request(path, true, async (_, init) => { assert.equal(init?.body, '{}'); return new Response('{}'); });
   }
   assert.equal(controlPath('a/b', 'start', 'c d'), '/api/v1/local/projects/a%2Fb/services/c%20d/start');
+});
+test('project-wide stop review is scoped and cancellation never calls the action', () => {
+  const previousWindow = globalThis.window;
+  const prompts: string[] = [];
+  let accepted = false;
+  const paths: string[] = [];
+  globalThis.window = { confirm: (message: string) => { prompts.push(message); return accepted; } } as unknown as Window & typeof globalThis;
+  try {
+    const tree = ContainerControls({ project: { id: 'llama', project_name: 'compose-llama' } as Project,
+      nodeId: 'original-node', nodeLabel: 'Original host (Peer)', busy: false, onAction: path => paths.push(path) });
+    const stop = (toChildArray(tree.props.children) as VNode<Record<string, unknown>>[])[1];
+    (stop.props.onClick as () => void)();
+    assert.deepEqual(paths, []);
+    assert.match(prompts[0], /ALL Compose services.*project llama \(compose-llama\).*Original host \(Peer\)/);
+    accepted = true;
+    (stop.props.onClick as () => void)();
+    assert.deepEqual(paths, [nodeControlPath('original-node', 'llama', 'stop')]);
+  } finally { globalThis.window = previousWindow; }
 });
 test('snapshot read returns status and disables cache', async () => {
   const data = await request('/snapshot', false, async (_, init) => {
@@ -343,7 +365,7 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
     gpuItems.map(n => n.key),
     ['GPU-1111', 'GPU-2222'],
   );
-  assert.match(text, /Workstation metrics/);
+  assert.match(text, /Host resources — all processes on this node/);
   assert.ok(text.includes(formatSampledAt(sampledAt)));
   assert.match(text, /37\.5%/);
   assert.match(text, /16 logical cores/);
@@ -351,15 +373,17 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
   assert.match(text, /8\.0 GiB \/ 32\.0 GiB used/);
   assert.equal(nodes.filter(n => n.props.class === 'metric-value').length, 2);
   assert.match(text, /GPU 0: RTX 4090/);
-  assert.match(text, /UUID: GPU-1111/);
+  assert.match(text, /UUID GPU-1111/);
   assert.match(text, /65%/);
   assert.match(text, /12\.0 GiB \/ 24\.0 GiB \(50\.0%\)/);
   assert.match(text, /GPU 1: RTX 3090/);
-  assert.match(text, /UUID: GPU-2222/);
+  assert.match(text, /UUID GPU-2222/);
   assert.match(text, /10%/);
   assert.match(text, /512\.0 MiB \/ 24\.0 GiB \(2\.1%\)/);
   assert.doesNotMatch(text, /\bSTALE\b/);
-  assert.match(text, /Latest sample · Bars: 0–100%/);
+  assert.match(text, /Compute busy/);
+  assert.match(text, /Memory used/);
+  assert.doesNotMatch(text, /Collection begins|Dots = measured|Memory: solid/);
   const meters = nodes.filter(n => n.props.role === 'meter');
   assert.equal(meters.length, 6);
   assert.deepEqual(meters.map(n => n.props['aria-valuenow']), [37.5, 25, 65, 50, 10, 100 * 512 * mib / (24 * gib)]);
@@ -468,7 +492,7 @@ test('MetricsPanel meters retain cached values when stale and never turn invalid
     const tree = MetricsPanel({ metrics, ...state });
     const meters = collectNodes(tree).filter(n => n.props.role === 'meter');
     assert.deepEqual(meters.map(n => n.props['aria-valuenow']), [0, 100, 50]);
-    assert.match(collectText(tree), /Cached sample/);
+    assert.match(collectText(tree), /Cached metrics — not current/);
     assert.match(collectText(tree), /STALE/);
     assert.match(collectText(tree), /Utilization: Unavailable/);
     for (const meter of meters) {
