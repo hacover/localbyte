@@ -14,6 +14,12 @@ export interface ReleaseMetadata {
 
 const shellQuote = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
 
+export function automatedInstallCommand(origin: string) {
+  const url = new URL('/install.sh', origin);
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported download origin');
+  return `curl -sSL ${shellQuote(url.href)} | bash -s -- ${shellQuote(origin)}`;
+}
+
 export function installationCommands(origin: string) {
   const url = new URL('/api/v1/distribution/localbyte.tar.gz', origin);
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported download origin');
@@ -73,12 +79,32 @@ export function InstallStatus({ release, error, origin = typeof window !== 'unde
           <details><summary>Exact runtime requirements and daemon checksum</summary><pre>{release.platform}</pre><p>Daemon SHA-256: <code>{release.daemon_sha256}</code></p></details>
           <p>Run these sections in order in the same terminal on the new workstation, as your normal user — no sudo. Compare <code>sha256sum "$HOME/Downloads/localbyte.tar.gz"</code> with the archive checksum above before extraction. Read INSTALL.md and PLATFORM before installation.</p>
           <div class="install-commands">
-            {installationCommands(origin).map(step => <section key={step.title} class="install-command-section" aria-label={`${step.title} commands`}>
-              <div class="install-command-heading"><h4>{step.title}</h4><CopyCommandButton title={step.title} command={step.command} /></div>
-              {step.title === 'Configure' && <p class="hint">Replace every placeholder with this workstation’s paths, Compose identity, model, and network settings. Existing config is not overwritten. Use another editor if nano is unavailable.</p>}
-              {step.title === 'Start' && <p class="hint">Finish configuration and provide Docker/Compose and the required runtime first. Then open http://127.0.0.1:9140. This starts only the dashboard, not inference.</p>}
-              <pre><code>{step.command}</code></pre>
-            </section>)}
+            <details class="install-mode-details" open>
+              <summary><h4>Automatic Setup & Launch (Recommended)</h4></summary>
+              <p class="hint">Downloads release, verifies checksums, discovers ~/o/env/llama-cpp/, generates config.toml and starts Localbyte.</p>
+              <section class="install-command-section" aria-label="Automated install command">
+                <div class="install-command-box">
+                  <pre><code>{automatedInstallCommand(origin)}</code></pre>
+                  <CopyCommandButton title="Automated Install" command={automatedInstallCommand(origin)} />
+                </div>
+              </section>
+            </details>
+            <details class="install-mode-details">
+              <summary><h4>Manual Step-by-Step Installation</h4></summary>
+              <div class="manual-install-steps">
+                {installationCommands(origin).map(step => <div key={step.title} class="install-step-group">
+                  <h4>{step.title}</h4>
+                  {step.title === 'Configure' && <p class="hint">Replace every placeholder with this workstation’s paths, Compose identity, model, and network settings. Existing config is not overwritten. Use another editor if nano is unavailable.</p>}
+                  {step.title === 'Start' && <p class="hint">Finish configuration and provide Docker/Compose and the required runtime first. Then open http://127.0.0.1:9140. This starts only the dashboard, not inference.</p>}
+                  <section class="install-command-section" aria-label={`${step.title} commands`}>
+                    <div class="install-command-box">
+                      <pre><code>{step.command}</code></pre>
+                      <CopyCommandButton title={step.title} command={step.command} />
+                    </div>
+                  </section>
+                </div>)}
+              </div>
+            </details>
           </div>
         </>}
     <p class="hint">No automatic dependency installer. No source-node config, identity, models or state. Existing config/state are preserved; installation never enables or starts services. LAN access is unauthenticated: download only from a trusted publisher.</p>

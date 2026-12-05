@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { InstallStatus, installationCommands, type ReleaseMetadata } from './install';
+import { InstallStatus, automatedInstallCommand, installationCommands, type ReleaseMetadata } from './install';
 
 const flatten = (node: any): string => Array.isArray(node) ? node.map(flatten).join(' ') : typeof node === 'object' && node ? flatten(node.props?.children) : node == null ? '' : String(node);
 const links = (node: any): any[] => Array.isArray(node) ? node.flatMap(links) : typeof node === 'object' && node ? [...(node.type === 'a' ? [node] : []), ...links(node.props?.children)] : [];
@@ -18,6 +18,10 @@ test('install panel is labelled and manual with a fixed same-origin download', (
 });
 
 test('installation commands cover the five manual steps without source-node paths', () => {
+  const autoCmd = automatedInstallCommand('http://192.168.1.20:9140');
+  assert.equal(autoCmd, "curl -sSL 'http://192.168.1.20:9140/install.sh' | bash -s -- 'http://192.168.1.20:9140'");
+  assert.throws(() => automatedInstallCommand('file:///tmp/'), /Unsupported download origin/);
+
   const steps = installationCommands('http://192.168.1.20:9140');
   assert.deepEqual(steps.map(step => step.title), ['Download', 'Extract', 'Install', 'Configure', 'Start']);
   assert.match(steps[0].command, /curl --fail --location/);

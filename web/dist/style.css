@@ -371,12 +371,65 @@ pre {
 .refresh-row button { flex-shrink: 0; }
 .topbar { margin-bottom: 0.5rem; }
 .topbar .badge { max-width: 22rem; }
-.install-command-section { margin: 0.75rem 0; min-width: 0; }
-.install-command-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
-.install-command-heading h4 { margin: 0; }
-.copy-command-control { display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; justify-content: flex-end; }
-.copy-command { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0.5rem; }
-.install-command-section pre { margin-bottom: 0; overflow-wrap: anywhere; }
+.install-mode-details { margin: 0.75rem 0; border: 1px solid #8886; border-radius: 0.4rem; padding: 0.25rem 0.75rem 0.75rem; }
+.install-mode-details summary { font-size: 1rem; }
+.install-mode-details summary h4 { display: inline; margin: 0; }
+.install-step-group { margin: 0.85rem 0; min-width: 0; }
+.install-step-group > h4 { margin: 0 0 0.25rem; font-size: 1rem; }
+.install-step-group > .hint { margin: 0 0 0.25rem; }
+.install-command-section {
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  margin: 0.25rem 0 0.5rem;
+  min-width: 0;
+}
+.install-command-section > h4 { margin: 0 0 0.5rem; }
+.install-command-box {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border: 1px solid #8886;
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, CanvasText 4%, Canvas);
+  padding: 0.25rem 0.5rem;
+  margin: 0.5rem 0;
+}
+.install-command-box pre {
+  flex: 1;
+  margin: 0;
+  border: none;
+  background: transparent;
+  padding: 0.5rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.install-command-box > .copy-command-control {
+  flex-shrink: 0;
+  margin-left: 0.5rem;
+}
+.copy-command-control { display: inline-flex; align-items: center; gap: 0.35rem; }
+.copy-command {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: 0.35rem;
+  padding: 0.4rem;
+  min-width: 36px;
+  min-height: 36px;
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.75;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.copy-command:hover {
+  opacity: 1;
+  background: color-mix(in srgb, CanvasText 12%, transparent);
+}
 .connection-status { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3rem; min-width: 0; max-width: 100%; }
 .connection-status .refresh-row { margin-bottom: 0; }
 .connection-status .refresh-row p { text-align: right; }

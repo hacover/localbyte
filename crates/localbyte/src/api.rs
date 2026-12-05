@@ -125,6 +125,18 @@ pub(crate) fn coordinator_router_with_distribution(
         )
         .layer(axum::Extension(distribution))
         .route(
+            "/install.sh",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    include_str!("../../../scripts/install.sh"),
+                )
+            }),
+        )
+        .route(
             "/",
             get(|| async {
                 (
