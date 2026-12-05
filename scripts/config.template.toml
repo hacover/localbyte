@@ -1,0 +1,37 @@
+# MANUAL TEMPLATE: replace all /REPLACE paths and deployment names before use.
+# No source-workstation config, identity or state is included. This is not active.
+runner_binary = "@RUNNER_BINARY@"
+
+[node]
+name = "my-workstation"
+listen = "127.0.0.1:9140"
+allowed_hosts = ["127.0.0.1:9140", "localhost:9140"]
+# LAN use requires explicit trusted listen/authorities and firewall review.
+# discovery_interfaces = ["YOUR_LAN_INTERFACE"]
+# Keep a fresh default state directory on a new workstation; never clone node-id.
+
+[[projects]]
+id = "my-project"
+compose_file = "/REPLACE/with/existing/docker-compose.yml"
+project_name = "REPLACE-existing-compose-project-name"
+
+[[environments]]
+id = "my-inference"
+project = "my-project"
+service = "REPLACE-existing-compose-service"
+models_host_path = "/REPLACE/with/existing/models"
+models_container_path = "/REPLACE/with/container/models"
+model = "REPLACE-existing-model.gguf"
+version = "installed"
+health_url = "http://127.0.0.1:8080/health"
+inference_port = 8080
+startup_timeout_secs = 300
+stop_timeout_secs = 15
+
+[[environments.versions]]
+id = "installed"
+executable = "/REPLACE/with/container/llama-server"
+working_directory = "/REPLACE/with/container/bin"
+# Complete literal arguments for YOUR preinstalled version, excluding --model/-m.
+args = ["--host", "0.0.0.0", "--port", "8080"]
+env = {}

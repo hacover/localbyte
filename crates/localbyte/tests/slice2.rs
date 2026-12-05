@@ -518,7 +518,13 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
     }
-    for path in ["/", "/app.js", "/style.css", "/api/v1/local/snapshot"] {
+    for path in [
+        "/",
+        "/app.js",
+        "/style.css",
+        "/api/v1/local/snapshot",
+        "/api/v1/distribution",
+    ] {
         let r = app
             .clone()
             .oneshot(req("GET", path, "localhost:9140", None, false, ""))
@@ -527,6 +533,70 @@ async fn http_guards_inputs_operations_and_embedded_assets() {
         assert_eq!(r.status(), StatusCode::OK);
         assert!(r.headers().get("content-security-policy").is_some());
         assert!(r.headers().get("access-control-allow-origin").is_none());
+    }
+    for path in [
+        "/api/v1/distribution",
+        "/api/v1/distribution/localbyte.tar.gz",
+    ] {
+        for (host, origin) in [
+            ("evil.test", None),
+            ("localhost:9140", Some("http://evil.test")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req("GET", path, host, origin, false, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "localhost:9140")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(req("POST", path, "localhost:9140", None, true, "{}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let unavailable = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/api/v1/distribution/localbyte.tar.gz",
+            "localhost:9140",
+            None,
+            false,
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.headers()["cache-control"], "no-store");
+    assert_eq!(unavailable.headers()["x-content-type-options"], "nosniff");
+    for path in [
+        "/api/v1/distribution/etc/passwd",
+        "/api/v1/distribution/config.toml",
+        "/api/v1/distribution/node-id",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(req("GET", path, "localhost:9140", None, false, ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
     }
     let path = "/api/v1/local/environments/llama-main/start";
     for input in [

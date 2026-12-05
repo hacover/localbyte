@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tarfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -92,6 +93,35 @@ class InstallTests(unittest.TestCase):
         (self.bin / "systemctl").write_text("#!/bin/sh\necho active\n")
         self.run_installer("uninstall", success=False)
         self.assertTrue(self.unit.exists())
+
+    def test_neutral_template_and_matching_sidecar_are_installed_without_touching_config(self):
+        template = (SCRIPTS / "config.template.toml").read_bytes()
+        (self.bundle / "config.example.toml").write_bytes(template)
+        self.manifest()
+        with tarfile.open(self.bundle / "localbyte.tar.gz", "w:gz") as archive:
+            for path in sorted(self.bundle.iterdir()):
+                if path.name != "localbyte.tar.gz":
+                    archive.add(path, arcname=path.name)
+        config = self.home / ".config/localbyte/config.toml"
+        (self.home / ".config").mkdir(mode=0o700)
+        config.parent.mkdir(mode=0o700)
+        config.write_text("existing private config")
+        self.run_installer("install")
+        example = config.with_name("config.example.toml").read_text()
+        self.assertNotIn("@RUNNER_BINARY@", example)
+        self.assertNotIn("/ws/localbyte", example)
+        self.assertIn("/REPLACE/", example)
+        self.assertIn("/releases/", example)
+        self.assertEqual(config.read_text(), "existing private config")
+        installed = next((self.home / ".local/share/localbyte/releases").glob("*/localbyte.tar.gz"))
+        self.assertEqual(installed.read_bytes(), (self.bundle / "localbyte.tar.gz").read_bytes())
+        self.assertFalse((self.home / "systemctl-calls").exists())
+
+    def test_stale_sidecar_is_refused_before_any_writes(self):
+        with tarfile.open(self.bundle / "localbyte.tar.gz", "w:gz") as archive:
+            archive.add(self.bundle / "localbyte", arcname="localbyte")
+        self.run_installer("install", success=False)
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def test_checksum_failure_writes_nothing(self):
         (self.bundle / "localbyte-runner").write_text("corrupt")

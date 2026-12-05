@@ -17,6 +17,7 @@ import {
 } from './api';
 import { ContainerControls } from './controls';
 import { FleetEnvironment } from './fleet';
+import { InstallPanel } from './install';
 import { subscribeEvents } from './events';
 import { MetricsPanel } from './metrics';
 import { MetricHistory, type HistorySample } from './history';
@@ -84,7 +85,6 @@ function extractOperation(payload: unknown): Operation | null {
 
 function EnvironmentView({
   nodeId,
-  targetLabel,
   snapshot,
   blocked,
   draft,
@@ -92,7 +92,6 @@ function EnvironmentView({
   act,
 }: {
   nodeId: string;
-  targetLabel: string;
   snapshot: Snapshot;
   blocked: boolean;
   draft?: SelectionDraft;
@@ -115,11 +114,7 @@ function EnvironmentView({
     : snapshot.server === 'stopped' ? 'Start inference' : 'Start / switch inference — state unknown';
 
   return (
-    <section class="env-card">
-      <h3>
-        Inference server · {snapshot.environment}
-      </h3>
-      <p class="node-meta">Target: {targetLabel} · project {snapshot.project} · service {snapshot.service}</p>
+    <section class="env-card" aria-label={`Inference ${snapshot.environment} on node ${nodeId}, project ${snapshot.project}, service ${snapshot.service}`}>
       <div class="running-now">
         <strong>llama.cpp: {snapshot.server}{snapshot.busy ? ' · busy' : ''}</strong>
         <p class="active-model">{snapshot.active ? modelName(snapshot.active.model) : 'No ready inference configuration confirmed.'}</p>
@@ -211,7 +206,6 @@ function NodeCard({
       <header class="node-header">
         <div>
           <h2>{node.name || snapshot?.node || node.node_id}</h2>
-          <details><summary>Node details</summary><p><code>{node.node_id}</code> · API {node.api_version}{node.endpoint ? ` · ${node.endpoint}` : ''}</p></details>
         </div>
         <p class="node-meta node-status-line">{node.is_local ? 'Local' : 'Peer'} - Node {effectiveStatus === 'online' ? 'reachable' : effectiveStatus}{effectiveStale ? ' (cached)' : ''} - observed {formatTimestamp(snapshot?.observed_at)}</p>
         <div class="badge-group">
@@ -238,7 +232,6 @@ function NodeCard({
           {snapshot.environments.map(e => <EnvironmentView
             key={`${node.node_id}:${e.environment}`}
             nodeId={node.node_id}
-            targetLabel={`${node.name || node.node_id} (${node.is_local ? 'Local' : 'Peer'})`}
             snapshot={e}
             blocked={nodeBlocked || pending || Boolean(snapshot.projects.find(p => p.id === e.project)?.busy) || activeOperationProject === e.project}
             draft={drafts[`${node.node_id}:${e.environment}`]}
@@ -282,6 +275,7 @@ function NodeCard({
           })}
         </>
       )}
+      <details class="node-details"><summary>Node details</summary><p><code>{node.node_id}</code> · API {node.api_version}{node.endpoint ? ` · ${node.endpoint}` : ''}</p></details>
     </section>
   );
 }
@@ -388,7 +382,7 @@ function App() {
     // Evaluate the current clock and synchronous read store, not a rendered button
     // or a closure from before an async refresh failure / silent deadline expiry.
     if (targetStale(reads.state, nodeId, Date.now())) {
-      setError('Command not sent: target status was STALE / unverified. Refresh status before submitting a new command. Nothing was queued.');
+      setError('Command not sent: target status was STALE / unverified. Wait for automatic status verification before submitting a new command. Nothing was queued.');
       return;
     }
     if (!submissionGuard.current.tryBegin()) {
@@ -505,9 +499,6 @@ function App() {
       <header class="topbar">
         <div>
           <h1>localbyte</h1>
-          <p class="node-meta">
-            Inference workspace · trusted LAN only
-          </p>
         </div>
         <div class="connection-status">
           <span class={`badge ${sseConnected ? 'badge-online' : 'badge-offline'}`}>
@@ -520,13 +511,14 @@ function App() {
         {inventoryStale(readState, now) && readState.inventoryHealth.succeededAt !== undefined && ` · Last verified ${Math.max(0, Math.floor((now - readState.inventoryHealth.succeededAt) / 1000))}s ago`}
         {readState.inventoryHealth.error && ` · ${readState.inventoryHealth.error}`}
       </p>
-      <button title="Read-only refresh; no commands are retried. Automatic reads every 10s; state expires after 30s." onClick={() => void resync()}>Refresh status</button></div>
+      </div>
         </div>
       </header>
+      <InstallPanel />
 
       {nodesData && (
         <div class="fleet">
-          <details class="fleet-overview" open><summary>Fleet overview · {nodesData.nodes.length} nodes</summary>
+          <div class="fleet-overview">
             <nav class="node-summary-bar" aria-label="Fleet nodes">
               {nodesData.nodes.map(node => {
                 const snap = peerSnapshots[node.node_id]?.snapshot;
@@ -546,7 +538,7 @@ function App() {
                 </button>;
               })}
             </nav>
-          </details>
+          </div>
         </div>
       )}
 

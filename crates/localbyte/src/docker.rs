@@ -640,7 +640,7 @@ pub fn listening(s: &str, port: u16) -> bool {
                 .is_some_and(|(_, p)| u16::from_str_radix(p, 16) == Ok(port))
     })
 }
-fn validate_elf(b: &[u8], arch: &str) -> Result<(), String> {
+pub(crate) fn validate_elf(b: &[u8], arch: &str) -> Result<(), String> {
     let invalid = || {
         "runner must be a matching static 64-bit little-endian Linux ELF (build musl)".to_owned()
     };
@@ -654,7 +654,7 @@ fn validate_elf(b: &[u8], arch: &str) -> Result<(), String> {
     let offset = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
     let size = u16::from_le_bytes(b[54..56].try_into().unwrap()) as usize;
     let count = u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
-    if size < 4 || count == 0 {
+    if size < 56 || count == 0 {
         return Err(invalid());
     }
     for index in 0..count {
@@ -663,10 +663,28 @@ fn validate_elf(b: &[u8], arch: &str) -> Result<(), String> {
             .and_then(|v| offset.checked_add(v))
             .ok_or_else(invalid)?;
         let header = b
-            .get(pos..pos.checked_add(4).ok_or_else(invalid)?)
+            .get(pos..pos.checked_add(size).ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
-        if u32::from_le_bytes(header.try_into().unwrap()) == 3 {
-            return Err(invalid());
+        match u32::from_le_bytes(header[..4].try_into().unwrap()) {
+            3 => return Err(invalid()), // PT_INTERP
+            2 => {
+                // Static PIE has PT_DYNAMIC, but must not depend on shared libraries.
+                let offset = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+                let len = u64::from_le_bytes(header[32..40].try_into().unwrap()) as usize;
+                let dynamic = b
+                    .get(offset..offset.checked_add(len).ok_or_else(invalid)?)
+                    .ok_or_else(invalid)?;
+                if !len.is_multiple_of(16)
+                    || dynamic
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .any(|entry| u64::from_le_bytes(entry[..8].try_into().unwrap()) == 1)
+                {
+                    return Err(invalid()); // DT_NEEDED
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -747,6 +765,12 @@ mod tests {
         assert!(validate_elf(&elf, "amd64").is_ok());
         assert!(validate_elf(&elf, "arm64").is_err());
         elf[64..68].copy_from_slice(&3u32.to_le_bytes());
+        assert!(validate_elf(&elf, "amd64").is_err());
+        elf[64..68].copy_from_slice(&2u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&112u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&16u64.to_le_bytes());
+        assert!(validate_elf(&elf, "amd64").is_ok());
+        elf[112..120].copy_from_slice(&1u64.to_le_bytes());
         assert!(validate_elf(&elf, "amd64").is_err());
         assert!(validate_elf(b"not ELF", "amd64").is_err());
     }

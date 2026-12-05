@@ -14,7 +14,7 @@ while [ "$#" -gt 0 ]; do
             echo "Usage: $0 [--config /absolute/config.toml] [--replace-pid PID]"
             echo 'Builds current sources, then starts only the dashboard. Never use sudo.'
             echo 'First restart of a manual daemon requires its explicit --replace-pid.'
-            echo 'Requires Linux x86_64, Python 3.11+, npm, Cargo, flock; no tools are installed.'
+            echo 'Requires Linux x86_64/glibc, Python 3.11+, npm, Cargo with x86_64 musl toolchain, readelf, flock; no tools are installed.'
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -22,7 +22,7 @@ done
 [ "$(id -u)" -ne 0 ] || { echo 'Do not run as root/sudo' >&2; exit 1; }
 [ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || { echo 'Linux x86_64 required' >&2; exit 1; }
 case "$config:$cache" in /*:/*) ;; *) echo 'Config and cache paths must be absolute' >&2; exit 1 ;; esac
-for tool in python3 npm cargo flock; do command -v "$tool" >/dev/null || exit 1; done
+for tool in python3 npm cargo readelf flock; do command -v "$tool" >/dev/null || exit 1; done
 mkdir -p -- "$cache"
 # Serialize this workflow. Does not replace the daemon's own state flock.
 exec 9>"$cache/workflow.lock"
@@ -39,11 +39,12 @@ shutil.copytree(root, destination, ignore=shutil.ignore_patterns('.git', 'target
 PY
 (cd "$work/source/web" && npm ci && npm run build)
 # Fresh target prevents stale include_str! fingerprints for rebuilt frontend assets.
-CARGO_TARGET_DIR="$work/target" cargo build --manifest-path "$work/source/Cargo.toml" --locked --release --target x86_64-unknown-linux-gnu -p localbyte
 release="$cache/releases/$(date -u +%Y%m%dT%H%M%SZ)-${work##*.}"
-mkdir -p -- "$release"
-cp -- "$work/target/x86_64-unknown-linux-gnu/release/localbyte" "$release/localbyte"
-(cd "$release" && sha256sum localbyte > SHA256SUMS)
+mkdir -p -- "$cache/releases"
+# One exact daemon + matching static runner + clean manual-install sidecar.
+# Packaging failure occurs BEFORE any running daemon is signalled.
+(cd "$work/source" && CARGO_TARGET_DIR="$work/target" sh scripts/package.sh "$release")
+chmod 444 "$release/localbyte.tar.gz"
 chmod 555 "$release/localbyte" "$release"
 echo "Release retained: $release"
 python3 -I - "$config" "$cache" "$release" "$replace_pid" <<'PY'

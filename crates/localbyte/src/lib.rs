@@ -1,5 +1,6 @@
 pub mod api;
 pub mod config;
+pub mod distribution;
 pub mod docker;
 pub mod events;
 pub mod metrics;

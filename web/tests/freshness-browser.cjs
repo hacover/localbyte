@@ -38,13 +38,15 @@ const server = http.createServer((req,res) => {
   await page.clock.install();
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   const commands = page.locator('.node-card button');
+  const refresh = async () => { await page.clock.setSystemTime(new Date(Date.now())); await page.clock.runFor(10_000); };
+  assert.equal(await page.getByRole('button',{name:'Refresh status',exact:true}).count(), 0);
   await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   assert.match(await page.locator('.topbar').innerText(),/SSE connected/);
   const initialValues = await page.locator('[role=meter]').evaluateAll(es=>es.map(e=>e.getAttribute('aria-valuenow')));
   assert.ok(await page.locator('.resource-chart svg[role=img]').count()>0,'accessible resource charts present');
   // Actual isolated browser offline test, SSE may still look connected.
   await context.setOffline(true);
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.body.innerText.includes('STALE — commands disabled'));
   assert.equal(await commands.count(),6);
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),0);
@@ -55,22 +57,22 @@ const server = http.createServer((req,res) => {
   await page.waitForTimeout(100);
   assert.equal(posts,0);
   await context.setOffline(false);
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   assert.equal(posts,0);
   // Snapshot-only failure: a remains actionable, b retains data and blocks.
   failB = true;
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.querySelector('.node-chip[data-node-id="b"] .node-indicator-unverified') !== null);
   const cachedChip = page.locator('.node-chip[data-node-id="b"]');
   assert.equal(await cachedChip.locator('.fleet-server-ready').count(), 0);
-  assert.match(await cachedChip.locator('.fleet-environment').first().innerText(), /Container: .*\(cached\).*llama.cpp server: .*\(cached\).*Model: .*\(cached\).*Context \(launch\): .*\(cached\)/s);
+  assert.match(await cachedChip.locator('.fleet-environment').first().textContent(), /Container: .*\(cached\).*llama\.cpp: .*\(cached\).*Model: .*\(cached\).*Preset: .*\(cached\)/s);
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),6);
   await page.locator('.node-chip[data-node-id="b"]').click();
   await page.waitForFunction(()=>document.body.innerText.includes('mock b snapshot unavailable'));
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),0);
   failB = false;
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   await page.locator('.node-chip[data-node-id="a"]').click();
   // Create only a mock uncertain outcome, then fail inventory. Status recovery
@@ -80,7 +82,7 @@ const server = http.createServer((req,res) => {
   assert.equal(posts,1);
   const requestId = await page.locator('.submission-banner code').first().innerText();
   failInventory = true;
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.body.innerText.includes('mock inventory unavailable'));
   await page.locator('.node-chip[data-node-id="b"]').click();
   await page.getByRole('button',{name:'Check outcome',exact:true}).click();
@@ -89,7 +91,7 @@ const server = http.createServer((req,res) => {
   assert.equal(await page.locator('.submission-banner code').first().textContent(),requestId);
   assert.equal(posts,1);
   failInventory = false;
-  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await refresh();
   await page.waitForFunction(()=>document.querySelectorAll('.node-card button:not(:disabled)').length===6);
   // Advance only the browser clock. No transport event can extend observation age.
   await page.clock.setSystemTime(new Date(Date.now()+31_000));

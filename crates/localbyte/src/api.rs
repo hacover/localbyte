@@ -110,7 +110,20 @@ pub fn fleet_router(fleet: Arc<Fleet>) -> Router {
 }
 
 pub fn coordinator_router(coordinator: Arc<Coordinator>) -> Router {
+    coordinator_router_with_distribution(coordinator, crate::distribution::Distribution::current())
+}
+
+pub(crate) fn coordinator_router_with_distribution(
+    coordinator: Arc<Coordinator>,
+    distribution: Arc<crate::distribution::Distribution>,
+) -> Router {
     Router::new()
+        .route("/api/v1/distribution", get(crate::distribution::metadata))
+        .route(
+            "/api/v1/distribution/localbyte.tar.gz",
+            get(crate::distribution::download),
+        )
+        .layer(axum::Extension(distribution))
         .route(
             "/",
             get(|| async {

@@ -16,6 +16,15 @@ are available; live service/reboot acceptance remains pending. See [roadmap](doc
 [Slice 6 validation](docs/11.slice6-validation.md), and
 [installation/recovery guide](docs/13.restart-safe-daily-use.md).
 
+## Install on another workstation
+
+Open the dashboard's **Install on another workstation** panel to download the
+verified exact running release, if its matching sidecar is available. Linux
+x86_64/glibc hosts and static x86_64 Linux container runners only; review PLATFORM
+for exact runtime requirements. Extract, verify and install manually: no dependency
+bootstrap, no copied active config/state, and no implicit service activation.
+See [Slice 8 architecture, evidence and pending live acceptance](docs/17.downloadable-release.md).
+
 ## Install for daily use
 
 See the [Slice 7 guide](docs/13.restart-safe-daily-use.md) for a native Linux x86_64

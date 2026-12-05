@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tarfile
 
 
 def fail(message):
@@ -53,8 +54,26 @@ def main():
         digest, name = line.split(maxsplit=1)
         sums[name.strip()] = digest
     for name in names:
-        if hashlib.sha256((source / name).read_bytes()).hexdigest() != sums.get(name):
+        if name not in sums:
+            fail(f"Missing package checksum: {name}")
+    for name, digest in sums.items():
+        if Path(name).name != name or (source / name).is_symlink():
+            fail("Invalid package checksum path")
+        if hashlib.sha256((source / name).read_bytes()).hexdigest() != digest:
             fail(f"Package checksum mismatch: {name}")
+    archive = source / "localbyte.tar.gz"
+    if archive.exists() or archive.is_symlink():
+        if archive.is_symlink():
+            fail("Refusing symlink archive")
+        # Only redistribute the exact verified extracted package, never a stale sidecar.
+        expected = set(sums) | {"SHA256SUMS"}
+        with tarfile.open(archive, "r:gz") as bundle:
+            members = bundle.getmembers()
+            if len(members) != len(expected) or {m.name for m in members} != expected:
+                fail("Sidecar contents differ from extracted package")
+            for member in members:
+                if not member.isfile() or bundle.extractfile(member).read() != (source / member.name).read_bytes():
+                    fail("Sidecar differs from extracted package")
     release = hashlib.sha256((source / "SHA256SUMS").read_bytes()).hexdigest()[:20]
     unit_content = (source / "localbyte.service.in").read_text().replace("@RELEASE@", release).encode()
     unit = home / ".config/systemd/user/localbyte.service"
@@ -92,10 +111,13 @@ def main():
     directory(destination, private=True)
     for name in ("localbyte", "localbyte-runner"):
         create(destination / name, (source / name).read_bytes(), 0o700)
+    if archive.exists():
+        create(destination / "localbyte.tar.gz", archive.read_bytes(), 0o400)
     # A reviewed example, NOT an active config. Existing config.toml is untouched.
     text = (source / "config.example.toml").read_text()
     text = text.replace("/ws/localbyte/target/x86_64-unknown-linux-musl/release/localbyte-runner",
                         str(destination / "localbyte-runner"))
+    text = text.replace("@RUNNER_BINARY@", str(destination / "localbyte-runner"))
     create(example, text.encode(), 0o600)
     create(unit, unit_content, 0o600)
     print(f"Installed {destination}; no service was enabled or started.")

@@ -44,7 +44,7 @@ const server = http.createServer((req,res)=>{
    return route.fulfill({status:504,contentType:'application/json',body:JSON.stringify({error:'mock uncertain',code:'peer_timeout_uncertain'})});
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
-  await page.getByText('llama.cpp: ready',{exact:false}).waitFor();
+  await page.locator('.running-now strong').filter({hasText:'llama.cpp: ready'}).first().waitFor();
   const selectNode=id=>page.locator(`.node-chip[data-node-id="${id}"]`).click();
   assert.equal(await page.getByRole('combobox',{name:'Choose node (navigation only)'}).count(),0);
   assert.equal(await page.locator('.node-chip .node-indicator-online[aria-label="Node reachable — verified"]').count(),3);
@@ -53,14 +53,23 @@ const server = http.createServer((req,res)=>{
   const chipBox = await page.locator('.node-chip').first().boundingBox();
   assert.ok(indicatorBox.x > chipBox.x + chipBox.width / 2 && indicatorBox.y < chipBox.y + 35, 'Status indicator is in the top-right corner');
   const fleetReady = page.locator('.node-chip[data-node-id="a"] .fleet-environment').first();
-  assert.equal(await fleetReady.locator('.fleet-server-ready').innerText(), 'llama.cpp server: ready');
-  assert.equal(await fleetReady.locator('.fleet-model').innerText(), 'Model: '+longModel);
-  assert.equal(await fleetReady.locator('.fleet-context').innerText(), 'Context (launch): 126K tokens');
-  assert.match(await fleetReady.innerText(), /Environment: primary\nContainer: running/);
+  assert.match(await fleetReady.locator('.fleet-server-ready').innerText(), /⚙\s*llama\.cpp: ready/);
+  assert.equal(await fleetReady.locator('.fleet-model').getAttribute('title'), 'Loaded model: '+longModel);
+  assert.equal(await fleetReady.locator('.fleet-preset').getAttribute('title'), 'Confirmed preset: installed');
+  assert.equal(await fleetReady.locator('.fleet-model .fleet-glyph').innerText(), '✓');
+  assert.equal(await fleetReady.locator('.fleet-preset .fleet-glyph').innerText(), '✓');
+  assert.match(await fleetReady.innerText(), /Container: running/);
+  assert.equal(await fleetReady.locator('svg.docker-icon').count(), 1);
+  assert.equal(await fleetReady.locator(':scope > .fleet-row-active').count(), 4);
+  const stoppedFleet = page.locator('.node-chip[data-node-id="b"] .fleet-environment').first();
+  assert.equal(await stoppedFleet.locator(':scope > .fleet-row-active').count(), 1, 'Only the running container is green when inference is stopped');
+  assert.doesNotMatch(await page.locator('.fleet').innerText(), /Fleet overview|Environment:|Context \(launch\)/);
+  assert.equal(await page.locator('.fleet-overview summary').count(), 0);
   assert.equal(await page.locator('.node-chip[data-node-id="a"] strong').innerText(), 'tuf-env');
   assert.equal(await page.locator('.node-chip[data-node-id="a"] .node-role').innerText(), 'Local');
   assert.equal(await page.locator('.node-chip .fleet-environment').count(), 6);
-  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model').first().innerText(), 'Model: None');
+  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model').first().getAttribute('title'), 'Loaded model: None');
+  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model .fleet-glyph').first().innerText(), '—');
   const stateBox = await fleetReady.locator('.fleet-server-state').boundingBox();
   const modelBox = await fleetReady.locator('.fleet-model').boundingBox();
   assert.ok(modelBox.y >= stateBox.y + stateBox.height, 'Fleet model appears on a separate line');
@@ -99,6 +108,10 @@ const server = http.createServer((req,res)=>{
   assert.equal(await page.locator('.running-now strong').first().innerText(), 'llama.cpp: ready');
   assert.equal(await page.locator('.running-now .node-meta').first().innerText(), 'installed');
   assert.doesNotMatch(await page.locator('.running-now').first().innerText(), /Container running|Preset /);
+  assert.equal(await page.getByRole('button',{name:'Refresh status',exact:true}).count(),0);
+  assert.equal(await page.locator('.node-header details').count(),0);
+  assert.equal(await page.locator('.node-card').evaluate(el=>el.lastElementChild.matches('.node-details')),true);
+  assert.doesNotMatch(await page.locator('.env-card').first().innerText(), /Inference server ·|Target:/);
   assert.equal(await page.locator('.env-card').count(),2,'all configured environments preserved');
   assert.equal(await page.locator('.project-card').count(),2,'projects without environments preserved');
   assert.equal(await page.getByRole('button',{name:'Stop all project containers'}).count(),0,'broad controls hidden by default');
@@ -153,7 +166,7 @@ const server = http.createServer((req,res)=>{
   await page.getByText('Project-wide controls · llama · ALL SERVICES',{exact:true}).click();
   // Mobile reload exposes fleet navigation; selected inference remains easy to reach.
   await page.setViewportSize({width:375,height:812});await page.reload();
-  await page.getByText('llama.cpp: ready',{exact:false}).waitFor();
+  await page.locator('.running-now strong').filter({hasText:'llama.cpp: ready'}).first().waitFor();
   await currentAboveFold();await noOverflow();await shot('mobile-375-light');
   const modelSelect = primary().getByRole('combobox',{name:'Model',exact:true});
   assert.equal(await modelSelect.getAttribute('title'), longModel);
@@ -164,7 +177,7 @@ const server = http.createServer((req,res)=>{
    assert.ok(boxes.every(b=>b.h>=44),JSON.stringify(boxes));
   }
   await page.emulateMedia({colorScheme:'dark'});await shot('mobile-375-dark');await noOverflow();
-  await page.setViewportSize({width:1280,height:800});await page.reload();await page.getByText('llama.cpp: ready',{exact:false}).waitFor();
+  await page.setViewportSize({width:1280,height:800});await page.reload();await page.locator('.running-now strong').filter({hasText:'llama.cpp: ready'}).first().waitFor();
   await currentAboveFold();await contrastAudit('dark');await shot('desktop-1280-dark');
   // 200% equivalent layout viewport and forced-colors smoke (not full accessibility certification).
   await page.setViewportSize({width:640,height:400});await noOverflow();await shot('desktop-200pct-layout');

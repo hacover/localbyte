@@ -3,7 +3,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const http = require('http'), fs = require('fs'), path = require('path'), assert = require('assert/strict');
 const out = process.env.CHART_EVIDENCE_DIR || '/tmp/localbyte-charts/evidence';
 fs.mkdirSync(out, { recursive: true });
-const start = Date.now(); let time = start, step = 0, fail = false, mutations = 0, intercepted = 0;
+const start = Date.now(); let time = start, step = 0, fail = false, mutations = 0, intercepted = 0, eventStream;
 const summary = id => ({ node_id:id, name:id==='a'?'Local workstation':'GPU worker',api_version:'1',is_local:id==='a',status:'online',stale:false,last_seen:time,endpoint:null,error:null });
 const gib = 1024**3;
 function snapshot(id) {
@@ -12,7 +12,7 @@ function snapshot(id) {
 }
 const server = http.createServer((req,res)=>{
  if(!['GET','HEAD'].includes(req.method)){mutations++;res.writeHead(405);res.end();return;}
- if(req.url==='/api/v1/events'){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write(': mock connected\n\n');return;}
+ if(req.url==='/api/v1/events'){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write(': mock connected\n\n');eventStream=res;return;}
  if(req.url.startsWith('/api/')){
   res.setHeader('Content-Type','application/json');
   if(req.url==='/api/v1/nodes')return res.end(JSON.stringify({local_node_id:'a',boot_id:'fleet',revision:1,nodes:['a','b'].map(summary)}));
@@ -38,7 +38,7 @@ const server = http.createServer((req,res)=>{
   const refresh=async()=>{
    await page.evaluate(now=>{window.__clock=now;},time);
    const response=page.waitForResponse(r=>r.url().endsWith('/nodes/b/snapshot'));
-   await page.getByRole('button',{name:'Refresh status',exact:true}).click();await response;
+   eventStream.write('event: metrics_changed\ndata: {}\n\n');await response;
    await page.waitForTimeout(80);
   };
   // Repeated snapshots must not become chart data.
