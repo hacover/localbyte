@@ -1,5 +1,7 @@
 # Slice 4: repeat projects/environments for genuinely configured deployments.
 # Versions share their environment's one container. Restart the daemon after edits.
+# context-64k-kv-q4 and context-128k-kv-q4 require model context support,
+# sufficient VRAM, and a llama.cpp build supporting q4_0 K/V + flash attention.
 # Build a static runner first; the daemon validates ELF platform/static linkage.
 runner_binary = "/ws/localbyte/target/x86_64-unknown-linux-musl/release/localbyte-runner"
 
@@ -40,4 +42,18 @@ working_directory = "/workspace/llama.cpp/build/bin"
 # Complete per-version argv, excluding -m/--model. These are bounded acceptance
 # settings, not the existing wrapper's much larger 65536-token context.
 args = ["--host", "0.0.0.0", "--port", "8080", "--reasoning", "off", "--parallel", "1", "--ctx-size", "4096", "--n-gpu-layers", "999", "--flash-attn", "on"]
+env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64", PATH = "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
+
+[[environments.versions]]
+id = "context-64k-kv-q4"
+executable = "/workspace/llama.cpp/build/bin/llama-server"
+working_directory = "/workspace/llama.cpp/build/bin"
+args = ["--host", "0.0.0.0", "--port", "8080", "--reasoning", "off", "--parallel", "1", "--ctx-size", "65536", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64", PATH = "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
+
+[[environments.versions]]
+id = "context-128k-kv-q4"
+executable = "/workspace/llama.cpp/build/bin/llama-server"
+working_directory = "/workspace/llama.cpp/build/bin"
+args = ["--host", "0.0.0.0", "--port", "8080", "--reasoning", "off", "--parallel", "1", "--ctx-size", "131072", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
 env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64", PATH = "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }

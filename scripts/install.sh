@@ -201,17 +201,31 @@ service = "llama-svc-spark-env"
 models_host_path = "${MODELS_DIR}"
 models_container_path = "/workspace/models"
 model = "${SELECTED_MODEL}"
-version = "installed"
+version = "context-32k-kv-q4"
 health_url = "http://127.0.0.1:8080/health"
 inference_port = 8080
 startup_timeout_secs = 300
 stop_timeout_secs = 15
 
 [[environments.versions]]
-id = "installed"
+id = "context-32k-kv-q4"
 executable = "/workspace/llama.cpp/build/bin/llama-server"
 working_directory = "/workspace"
-args = ["--host", "0.0.0.0", "--port", "8080"]
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "32768", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin" }
+
+[[environments.versions]]
+id = "context-64k-kv-q4"
+executable = "/workspace/llama.cpp/build/bin/llama-server"
+working_directory = "/workspace"
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "65536", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin" }
+
+[[environments.versions]]
+id = "context-128k-kv-q4"
+executable = "/workspace/llama.cpp/build/bin/llama-server"
+working_directory = "/workspace"
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "131072", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
 env = { LD_LIBRARY_PATH = "/workspace/llama.cpp/build/bin" }
 EOF
 chmod 0600 "${CONFIG_FILE}"

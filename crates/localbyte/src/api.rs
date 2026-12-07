@@ -165,6 +165,10 @@ pub(crate) fn coordinator_router_with_distribution(
         )
         .route("/api/v1/local/snapshot", get(local_snapshot))
         .route("/api/v1/local/environments/{id}/start", post(local_start))
+        .route(
+            "/api/v1/local/environments/{id}/ensure-ready",
+            post(local_ensure_ready),
+        )
         .route("/api/v1/local/environments/{id}/stop", post(local_stop))
         .route("/api/v1/local/projects/{id}/{action}", post(local_project))
         .route(
@@ -308,6 +312,35 @@ fn submit_local_start(
         .map_err(submit_error)
 }
 
+fn submit_local_ensure_ready(
+    fleet: &Fleet,
+    id: &str,
+    input: Start,
+) -> Result<(StatusCode, Json<Operation>), ApiError> {
+    if fleet.environment(id).is_none() {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown configured environment",
+        ));
+    }
+    let selection = match (input.version, input.model) {
+        (Some(version), Some(model)) => Some(Selection { version, model }),
+        (None, None) => None,
+        _ => {
+            return Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_selection",
+                "version and model required together",
+            ));
+        }
+    };
+    fleet
+        .submit_environment_with_request(id, "ensure-ready", selection, input.request_id.as_deref())
+        .map(|op| (StatusCode::ACCEPTED, Json(op)))
+        .map_err(submit_error)
+}
+
 fn submit_local_stop(
     fleet: &Fleet,
     id: &str,
@@ -325,6 +358,14 @@ async fn local_start(
     Json(input): Json<Start>,
 ) -> Result<impl IntoResponse, ApiError> {
     submit_local_start(&c.fleet, &id, input)
+}
+
+async fn local_ensure_ready(
+    State(c): State<Arc<Coordinator>>,
+    Path(id): Path<String>,
+    Json(input): Json<Start>,
+) -> Result<impl IntoResponse, ApiError> {
+    submit_local_ensure_ready(&c.fleet, &id, input)
 }
 
 async fn local_stop(

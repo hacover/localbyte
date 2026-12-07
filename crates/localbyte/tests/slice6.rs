@@ -393,6 +393,36 @@ async fn post_and_wait_local(
 }
 
 #[tokio::test]
+async fn ensure_ready_starts_once_and_preserves_ready_generation() {
+    let node = TestNode::spawn("ensure-ready").await;
+    let client = http_client();
+    let path = format!("/api/v1/local/environments/{}/ensure-ready", node.env_id);
+    let first = post_and_wait_local(&client, &node, &path, serde_json::json!({})).await;
+    assert_eq!(first.first.server, "ready");
+    let generation = first.first.runner.unwrap().generation;
+    let second = post_and_wait_local(&client, &node, &path, serde_json::json!({})).await;
+    assert_eq!(second.first.server, "ready");
+    assert_eq!(second.first.runner.unwrap().generation, generation);
+    let request_id = Uuid::new_v4().to_string();
+    let url = format!("{}{path}", node.base_url());
+    let body = serde_json::json!({"request_id": request_id});
+    let (status, first) = post_json(&client, &url, body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, duplicate) = post_json(&client, &url, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(first["id"], duplicate["id"]);
+    let (status, conflict) = post_json(
+        &client,
+        &url,
+        serde_json::json!({
+            "request_id": request_id, "version": "v2", "model": node.m2_id
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+}
+
+#[tokio::test]
 async fn missing_nvml_reports_unsupported_and_does_not_block_workload_lifecycle() {
     let mut node = TestNode::spawn("node-no-nvml").await;
     node.attach_metrics(
