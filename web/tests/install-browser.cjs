@@ -42,7 +42,13 @@ const server = http.createServer((req, res) => {
     await download.waitFor();
     assert.match(await page.getByRole('region',{name:'Manual workstation installation'}).innerText(), /Linux x86_64\/glibc.*Other platforms/s);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'No mobile overflow');
-    const steps = page.locator('.install-command-section');
+    const automatic = page.getByRole('region', { name: 'Automated install command', exact: true });
+    await automatic.getByRole('button').click();
+    await automatic.getByRole('status').filter({ hasText: 'Copied' }).waitFor();
+    assert.equal(await page.evaluate(() => window.__copied.at(-1)), await automatic.locator('pre code').textContent());
+    assert.match(await automatic.locator('pre').innerText(), /\/install\.sh/);
+    await page.getByText('Manual Step-by-Step Installation', { exact: true }).click();
+    const steps = page.locator('.manual-install-steps .install-command-section');
     assert.equal(await steps.count(), 5);
     for (let i = 0; i < 5; i++) {
       const step = steps.nth(i);

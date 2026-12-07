@@ -22,6 +22,10 @@ done
 [ "$(id -u)" -ne 0 ] || { echo 'Do not run as root/sudo' >&2; exit 1; }
 [ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || { echo 'Linux x86_64 required' >&2; exit 1; }
 case "$config:$cache" in /*:/*) ;; *) echo 'Config and cache paths must be absolute' >&2; exit 1 ;; esac
+[ -f "$config" ] && [ -r "$config" ] || {
+    printf 'Config file missing or unreadable: %s\nUse --config /absolute/path/to/config.toml to select an existing config.\n' "$config" >&2
+    exit 1
+}
 for tool in python3 npm cargo readelf flock; do command -v "$tool" >/dev/null || exit 1; done
 mkdir -p -- "$cache"
 # Serialize this workflow. Does not replace the daemon's own state flock.
@@ -78,6 +82,10 @@ def idle(value):
     elif isinstance(value, list):
         for item in value: idle(item)
 old = json.loads(record.read_text()) if record.exists() else None
+if old and not pathlib.Path(f'/proc/{old["pid"]}').exists():
+    print(f'Removing stale daemon record: PID {old["pid"]} no longer exists', flush=True)
+    record.unlink()
+    old = None
 if sys.argv[4]:
     assert old is None, 'Already tracked: omit --replace-pid'
     old = identity(int(sys.argv[4]))

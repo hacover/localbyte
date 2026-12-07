@@ -203,13 +203,13 @@ impl Manager {
         selection: Option<Selection>,
         request_id: Option<&str>,
     ) -> Result<Operation, SubmitError> {
-        if !matches!(action, "start" | "stop") {
+        if !matches!(action, "start" | "stop" | "ensure-ready") {
             return Err(SubmitError::Invalid("invalid action".into()));
         }
         if let Some(rid) = request_id {
             state::validate_uuid(rid).map_err(SubmitError::Invalid)?;
         }
-        let selected = if action == "start" {
+        let selected = if action != "stop" {
             let selected = selection.unwrap_or_else(|| Selection {
                 version: self.config.environment.version.clone(),
                 model: crate::models::model_id(&self.config.environment.model),
@@ -289,14 +289,16 @@ impl Manager {
         }
         {
             let mut s = self.snapshot.lock().unwrap();
-            s.server = if action == "start" {
-                "starting"
-            } else {
-                "stopping"
+            if action != "ensure-ready" {
+                s.server = if action == "start" {
+                    "starting"
+                } else {
+                    "stopping"
+                }
+                .into();
+                s.active = None;
             }
-            .into();
             s.error = None;
-            s.active = None;
             if selected.is_some() {
                 s.requested = selected.clone();
             }
@@ -323,13 +325,13 @@ impl Manager {
         }
         let manager = self.clone();
         let id = op.id.clone();
-        let start = action == "start";
+        let action = action.to_owned();
         thread::spawn(move || {
             gate._project.wait_for_observation();
-            let (result, launch_nonce) = if start {
-                manager.start(selected.as_ref().unwrap())
-            } else {
-                (manager.stop(), None)
+            let (result, launch_nonce) = match action.as_str() {
+                "start" => manager.start(selected.as_ref().unwrap()),
+                "ensure-ready" => manager.ensure_ready(selected.as_ref().unwrap()),
+                _ => (manager.stop(), None),
             };
             let final_state = if result.is_ok() {
                 "succeeded"
@@ -542,6 +544,24 @@ impl Manager {
                 self.record_observation("running", "unknown", None, Some(error.clone()));
                 Err(error)
             }
+        }
+    }
+    fn ensure_ready(&self, selected: &Selection) -> (Result<(), String>, Option<String>) {
+        // Observe under the admission gates, not from a possibly stale snapshot.
+        // Probe errors are uncertain: never replace an unverified running service.
+        if let Err(error) = self.observe() {
+            return (Err(error), None);
+        }
+        let snapshot = self.snapshot.lock().unwrap();
+        let ready = snapshot.server == "ready"
+            && snapshot.active.as_ref().is_some_and(|active| {
+                active.version == selected.version && active.model == selected.model
+            });
+        drop(snapshot);
+        if ready {
+            (Ok(()), None)
+        } else {
+            self.start(selected)
         }
     }
     fn start(&self, selected: &Selection) -> (Result<(), String>, Option<String>) {

@@ -22,16 +22,31 @@ service = "REPLACE-existing-compose-service"
 models_host_path = "/REPLACE/with/existing/models"
 models_container_path = "/REPLACE/with/container/models"
 model = "REPLACE-existing-model.gguf"
-version = "installed"
+version = "context-32k-kv-q4"
 health_url = "http://127.0.0.1:8080/health"
 inference_port = 8080
 startup_timeout_secs = 300
 stop_timeout_secs = 15
 
 [[environments.versions]]
-id = "installed"
+id = "context-32k-kv-q4"
 executable = "/REPLACE/with/container/llama-server"
 working_directory = "/REPLACE/with/container/bin"
 # Complete literal arguments for YOUR preinstalled version, excluding --model/-m.
-args = ["--host", "0.0.0.0", "--port", "8080"]
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "32768", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+env = {}
+
+# Requires a llama.cpp build supporting q4_0 K/V cache and flash attention.
+[[environments.versions]]
+id = "context-64k-kv-q4"
+executable = "/REPLACE/with/container/llama-server"
+working_directory = "/REPLACE/with/container/bin"
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "65536", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+env = {}
+
+[[environments.versions]]
+id = "context-128k-kv-q4"
+executable = "/REPLACE/with/container/llama-server"
+working_directory = "/REPLACE/with/container/bin"
+args = ["--host", "0.0.0.0", "--port", "8080", "--parallel", "1", "--ctx-size", "131072", "--n-gpu-layers", "999", "--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
 env = {}

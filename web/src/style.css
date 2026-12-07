@@ -281,7 +281,14 @@ dd { margin: 0; }
 .chart-scale { margin-bottom: 4px; }
 .chart-axis { margin-top: 5px; }
 .metrics-stale .chart-line { stroke-dasharray: 4 3; }
-/* Manual installation stays accessible without displacing the workspace. */
+/* Installation stays accessible without displacing the workspace. */
+.install-mode-details { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.install-mode-details summary h4 { display: inline; font-size: 12px; }
+.install-step-group { margin: 14px 0; min-width: 0; }
+.install-step-group > h4 { font-size: 12px; }
+.install-command-box { display: flex; align-items: flex-start; gap: 8px; min-width: 0; margin-top: 8px; }
+.install-command-box pre { flex: 1; min-width: 0; margin: 0; }
+.install-command-box > .copy-command-control { flex-shrink: 0; max-width: 110px; }
 .install-panel { position: relative; }
 .install-panel > summary { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 11px; white-space: nowrap; list-style: none; background: var(--surface); }
 .install-panel > summary::-webkit-details-marker { display: none; }
