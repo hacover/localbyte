@@ -53,23 +53,23 @@ const server = http.createServer((req,res)=>{
   const chipBox = await page.locator('.node-chip').first().boundingBox();
   assert.ok(indicatorBox.x > chipBox.x + chipBox.width / 2 && indicatorBox.y < chipBox.y + 35, 'Status indicator is in the top-right corner');
   const fleetReady = page.locator('.node-chip[data-node-id="a"] .fleet-environment').first();
-  assert.match(await fleetReady.locator('.fleet-server-ready').innerText(), /⚙\s*llama\.cpp: ready/);
+  assert.match(await fleetReady.locator('.fleet-server-ready').innerText(), /llama\.cpp ready/);
   assert.equal(await fleetReady.locator('.fleet-model').getAttribute('title'), 'Loaded model: '+longModel);
   assert.equal(await fleetReady.locator('.fleet-preset').getAttribute('title'), 'Confirmed preset: installed');
   assert.equal(await fleetReady.locator('.fleet-model .fleet-glyph').innerText(), '✓');
   assert.equal(await fleetReady.locator('.fleet-preset .fleet-glyph').innerText(), '✓');
-  assert.match(await fleetReady.innerText(), /Container: running/);
+  assert.match(await fleetReady.innerText(), /Container:\s*running/);
   assert.equal(await fleetReady.locator('svg.docker-icon').count(), 1);
-  assert.equal(await fleetReady.locator(':scope > .fleet-row-active').count(), 4);
+  assert.equal(await fleetReady.locator('.fleet-row-active').count(), 4);
   const stoppedFleet = page.locator('.node-chip[data-node-id="b"] .fleet-environment').first();
-  assert.equal(await stoppedFleet.locator(':scope > .fleet-row-active').count(), 1, 'Only the running container is green when inference is stopped');
+  assert.equal(await stoppedFleet.locator('.fleet-row-active').count(), 1, 'Only the running container is green when inference is stopped');
   assert.doesNotMatch(await page.locator('.fleet').innerText(), /Fleet overview|Environment:|Context \(launch\)/);
   assert.equal(await page.locator('.fleet-overview summary').count(), 0);
   assert.equal(await page.locator('.node-chip[data-node-id="a"] strong').innerText(), 'tuf-env');
   assert.equal(await page.locator('.node-chip[data-node-id="a"] .node-role').innerText(), 'Local');
   assert.equal(await page.locator('.node-chip .fleet-environment').count(), 6);
-  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model').first().getAttribute('title'), 'Loaded model: None');
-  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model .fleet-glyph').first().innerText(), '—');
+  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-model').first().innerText(), 'No loaded model');
+  assert.equal(await page.locator('.node-chip[data-node-id="b"] .fleet-preset').count(), 0, 'No meaningless preset None rows');
   const stateBox = await fleetReady.locator('.fleet-server-state').boundingBox();
   const modelBox = await fleetReady.locator('.fleet-model').boundingBox();
   assert.ok(modelBox.y >= stateBox.y + stateBox.height, 'Fleet model appears on a separate line');
@@ -100,7 +100,7 @@ const server = http.createServer((req,res)=>{
     const box=await page.locator(selector).first().boundingBox();assert.ok(box.y>=0&&box.y+box.height<=page.viewportSize().height,`${selector} must be in first viewport: ${JSON.stringify(box)}`);
    }
   };
-  assert.match(await page.locator('.node-status-line').innerText(), /^Local - Node reachable - observed /);
+  assert.match(await page.locator('.node-status-line > .node-meta').innerText(), /^Local · observed /);
   assert.doesNotMatch(await page.locator('.node-status-line').innerText(), /dashboard host|remote host/);
   const nodeTitleBox = await page.locator('.node-header h2').boundingBox();
   const nodeStatusBox = await page.locator('.node-status-line').boundingBox();
@@ -122,7 +122,7 @@ const server = http.createServer((req,res)=>{
   assert.equal(await page.getByText('UUID GPU-0-unique',{exact:false}).isVisible(),false);
   assert.equal(await page.locator('[role=meter]').count(),6);
   assert.equal(await page.locator('.resource-chart svg[role=img]').count(),6);
-  assert.match(await page.locator('.metrics-legend').textContent(), /Compute busy/);
+  assert.match(await page.locator('.metrics-legend').textContent(), /Compute/);
   assert.match(await page.locator('.refresh-row').innerText(), /Verified \d+s ago/);
   assert.equal(await page.locator('.connection-status > .badge').innerText(), 'SSE connected');
   const connectionBox = await page.locator('.connection-status > .badge').boundingBox();

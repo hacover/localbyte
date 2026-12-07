@@ -371,15 +371,17 @@ test('MetricsPanel renders available CPU, RAM, and multiple GPUs keyed by UUID w
   assert.match(text, /16 logical cores/);
   assert.match(text, /25\.0%/);
   assert.match(text, /8\.0 GiB \/ 32\.0 GiB used/);
-  assert.equal(nodes.filter(n => n.props.class === 'metric-value').length, 2);
+  assert.equal(nodes.filter(n => n.props.class === 'metric-value').length, 6);
   assert.match(text, /GPU 0: RTX 4090/);
   assert.match(text, /UUID GPU-1111/);
   assert.match(text, /65%/);
-  assert.match(text, /12\.0 GiB \/ 24\.0 GiB \(50\.0%\)/);
+  assert.match(text, /12\.0 GiB \/ 24\.0 GiB used/);
+  assert.match(text, /50\.0%/);
   assert.match(text, /GPU 1: RTX 3090/);
   assert.match(text, /UUID GPU-2222/);
   assert.match(text, /10%/);
-  assert.match(text, /512\.0 MiB \/ 24\.0 GiB \(2\.1%\)/);
+  assert.match(text, /512\.0 MiB \/ 24\.0 GiB used/);
+  assert.match(text, /2\.1%/);
   assert.doesNotMatch(text, /\bSTALE\b/);
   assert.match(text, /Compute busy/);
   assert.match(text, /Memory used/);
@@ -463,8 +465,8 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   const treeB = MetricsPanel({ metrics: perGpuFailure, stale: false, nodeStatus: 'online' });
   const textB = collectText(treeB);
   assert.match(textB, /GPU 0: Tesla T4/);
-  assert.match(textB, /Utilization: Unavailable/);
-  assert.match(textB, /VRAM: Unavailable/);
+  assert.match(textB, /UtilizationCompute busyUnavailable/);
+  assert.match(textB, /VRAMMemory usedUnavailable/);
   assert.match(textB, /NVML device query failed/);
   assert.equal(collectNodes(treeB).filter(n => n.props.role === 'meter').length, 2);
   assert.doesNotMatch(textB, /(?<![\d.])0(?:\.0)?%|(?<![\d.])0\.0 (?:GiB|MiB)/);
@@ -472,7 +474,8 @@ test('MetricsPanel renders explicit Unavailable / Unsupported without 0% or 0.0 
   const treeMissing = MetricsPanel({ metrics: undefined, stale: false, nodeStatus: 'online' });
   const textMissing = collectText(treeMissing);
   assert.match(textMissing, /Metrics unavailable/);
-  assert.match(textMissing, /not sampled yet/);
+  assert.match(textMissing, /[Nn]ot sampled yet/);
+  assert.doesNotMatch(textMissing, /Cached metrics/);
   assert.doesNotMatch(textMissing, /0%|0\.0 GiB/);
 });
 
@@ -494,7 +497,7 @@ test('MetricsPanel meters retain cached values when stale and never turn invalid
     assert.deepEqual(meters.map(n => n.props['aria-valuenow']), [0, 100, 50]);
     assert.match(collectText(tree), /Cached metrics — not current/);
     assert.match(collectText(tree), /STALE/);
-    assert.match(collectText(tree), /Utilization: Unavailable/);
+    assert.match(collectText(tree), /UtilizationCompute busyUnavailable/);
     for (const meter of meters) {
       assert.match(String(meter.props['aria-label']), /cached, stale/);
       assert.match(String(meter.props['aria-valuetext']), /stale cached sample/);

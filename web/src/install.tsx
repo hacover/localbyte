@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { request } from './api';
+import { Icon } from './ui';
 
 export interface ReleaseMetadata {
   available: boolean;
@@ -62,7 +63,7 @@ function CopyCommandButton({ title, command }: { title: string; command: string 
 }
 
 export function InstallStatus({ release, error, origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9140' }: { release?: ReleaseMetadata; error?: string; origin?: string }) {
-  return <section aria-label="Manual workstation installation" aria-live="polite">
+  return <section class="install-content" aria-label="Manual workstation installation" aria-live="polite">
     <p>Linux x86_64/glibc host · static x86_64 Linux container runner. Other platforms are not supported.</p>
     {!release ? <p role="status">{error ? `Download unavailable: ${error}` : 'Checking this running release…'}</p>
       : !release.available ? <p role="status">Download unavailable: {release.reason || 'No verified release bundle.'} Restore an intact matching release and restart its dashboard daemon; never substitute an older bundle.</p>
@@ -96,8 +97,8 @@ export function InstallPanel() {
     catch (e) { setError(String(e)); }
     finally { setLoading(false); }
   }
-  return <details class="install-panel" onToggle={event => { if (event.currentTarget.open) void check(); }}>
-    <summary>Install on another workstation</summary>
+  return <details class="install-panel" onKeyDown={event => { if (event.key === 'Escape') { event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus(); } }} onToggle={event => { if (event.currentTarget.open) void check(); }}>
+    <summary title="Install on another workstation"><Icon name="box" /><span class="install-summary-text">Install on another workstation</span></summary>
     <InstallStatus release={release} error={error} />
   </details>;
 }

@@ -66,7 +66,7 @@ const server = http.createServer((req,res) => {
   await page.waitForFunction(()=>document.querySelector('.node-chip[data-node-id="b"] .node-indicator-unverified') !== null);
   const cachedChip = page.locator('.node-chip[data-node-id="b"]');
   assert.equal(await cachedChip.locator('.fleet-server-ready').count(), 0);
-  assert.match(await cachedChip.locator('.fleet-environment').first().textContent(), /Container: .*\(cached\).*llama\.cpp: .*\(cached\).*Model: .*\(cached\).*Preset: .*\(cached\)/s);
+  assert.match(await cachedChip.locator('.fleet-environment').first().textContent(), /Container: .*\(cached\).*llama\.cpp .*\(cached\).*No loaded model \(cached\)/s);
   assert.equal(await page.locator('.node-card button:not(:disabled)').count(),6);
   await page.locator('.node-chip[data-node-id="b"]').click();
   await page.waitForFunction(()=>document.body.innerText.includes('mock b snapshot unavailable'));

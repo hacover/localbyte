@@ -24,16 +24,17 @@ const server = http.createServer((req, res) => {
 (async () => {
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   const browser = await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE_PATH || undefined});
-  const errors = [];
+  const errors = []; let interceptedMutations = 0;
   try {
     const page = await browser.newPage({viewport:{width:375,height:812}});
     page.on('pageerror', e => errors.push(String(e)));
+    await page.route('**/*', route => { if (['GET', 'HEAD'].includes(route.request().method())) return route.continue(); interceptedMutations++; return route.abort(); });
     await page.addInitScript(() => {
       window.__copied = [];
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copied.push(text); } } });
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    const summary = page.getByText('Install on another workstation', {exact:true});
+    const summary = page.locator('.install-panel > summary');
     await summary.waitFor();
     assert.equal(metadataReads, 0, 'No download work until requested');
     await summary.focus(); await page.keyboard.press('Enter');
@@ -69,7 +70,10 @@ const server = http.createServer((req, res) => {
     await summary.click(); mode = 'error'; await summary.click();
     await page.getByRole('status').filter({hasText:'Download unavailable:'}).waitFor();
     assert.equal(await download.count(),0);
-    assert.equal(mutations,0); assert.deepEqual(errors,[]);
+    assert.equal(mutations,0); assert.equal(interceptedMutations,0); assert.deepEqual(errors,[]);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.install-panel').getAttribute('open'), null);
+    assert.equal(await page.locator(':focus').getAttribute('title'), 'Install on another workstation');
     console.log('Install browser: keyboard entry, compatibility, mobile layout, download filename, mismatch and read failure pass; no mutations.');
   } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
