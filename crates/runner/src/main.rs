@@ -190,7 +190,10 @@ impl Supervisor {
             .mode(0o600)
             .open(&self.marker)
             .map_err(err)?;
-        marker.write_all(b"Uncertain ownership after runner loss. Inspect manually; never kill by stale PID.\n").and_then(|_| marker.sync_all()).map_err(err)?;
+        marker
+            .write_all(format!("{}\n", lifetime()?).as_bytes())
+            .and_then(|_| marker.sync_all())
+            .map_err(err)?;
         let mut command = ProcessCommand::new(&launch.executable);
         command
             .args(&launch.args)
@@ -319,9 +322,17 @@ fn serve(mut stream: UnixStream, state: &Mutex<Supervisor>, quit: &AtomicBool) {
 // Supported containers have private /tmp; sharing it deliberately causes a
 // conservative conflict, not a second runner. Never unlink the lock inode.
 const RUNTIME_DIR: &str = "/tmp/localbyte-runner";
+fn runtime_dir() -> PathBuf {
+    #[cfg(feature = "test-runtime")]
+    if let Some(path) = std::env::var_os("LOCALBYTE_TEST_RUNTIME_DIR") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(RUNTIME_DIR)
+}
 fn container_guard() -> Result<File> {
     use std::os::unix::fs::DirBuilderExt;
-    let runtime = Path::new(RUNTIME_DIR);
+    let runtime = runtime_dir();
+    let runtime = runtime.as_path();
     match fs::DirBuilder::new().mode(0o700).create(runtime) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -353,15 +364,74 @@ fn container_guard() -> Result<File> {
     }
     Ok(lock)
 }
+// A PID namespace's init process cannot be replaced without ending the namespace.
+// Bind the marker to its start time AND host boot and namespace identities; a
+// numeric PID, namespace inode, or boot ID alone can be reused across lifetimes.
+fn lifetime() -> Result<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(err)?;
+    let ns = fs::read_link("/proc/self/ns/pid").map_err(err)?;
+    let stat = fs::read_to_string("/proc/1/stat").map_err(err)?;
+    let fields: Vec<_> = stat
+        .rsplit_once(") ")
+        .ok_or("invalid init stat")?
+        .1
+        .split_whitespace()
+        .collect();
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" {
+        return Err("invalid init lifetime".into());
+    }
+    let start: u64 = fields[19].parse().map_err(err)?;
+    if start == 0 || boot.trim().is_empty() {
+        return Err("invalid lifetime identity".into());
+    }
+    Ok(format!(
+        "localbyte-lifetime-v1 {} {} {}",
+        boot.trim(),
+        ns.display(),
+        start
+    ))
+}
+fn recover_marker(marker: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(marker) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    if !meta.is_file()
+        || meta.is_symlink()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+        || meta.len() > 256
+    {
+        return Err("unsafe ownership marker; manual recovery required".into());
+    }
+    let recorded = fs::read_to_string(marker).map_err(err)?;
+    let current = lifetime().map_err(|e| format!("lifetime verification inconclusive: {e}"))?;
+    if recorded.trim_end_matches('\n') == current {
+        return Err(
+            "previous runner lifetime may still have workloads; manual recovery required".into(),
+        );
+    }
+    if !recorded.starts_with("localbyte-lifetime-v1 ") || recorded.lines().count() != 1 {
+        return Err("legacy or invalid ownership marker; manual recovery required".into());
+    }
+    // Only a different boot or namespace-init lifetime proves all processes in
+    // the old PID namespace have terminated. Refuse malformed records.
+    let parts: Vec<_> = recorded.split_whitespace().collect();
+    if parts.len() != 4
+        || parts[3].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        || !parts[2].starts_with("pid:[")
+        || !parts[2].ends_with(']')
+    {
+        return Err("invalid ownership marker; manual recovery required".into());
+    }
+    fs::remove_file(marker).map_err(err)
+}
 fn daemon(dir: &Path) -> Result<()> {
     // Held until all shutdown cleanup completes; automatic release on exit.
     let _container_guard = container_guard()?;
-    let marker = Path::new(RUNTIME_DIR).join("ownership.uncertain");
-    if marker.try_exists().map_err(err)?
-        || dir.join("ownership.uncertain").try_exists().map_err(err)?
-    {
-        return Err("uncertain ownership from previous runner; manual recovery required".into());
-    }
+    let marker = runtime_dir().join("ownership.uncertain");
     fs::create_dir_all(dir).map_err(err)?;
     let meta = fs::symlink_metadata(dir).map_err(err)?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -379,6 +449,10 @@ fn daemon(dir: &Path) -> Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err("runner already active (lock held)".into());
     }
+    if dir.join("ownership.uncertain").try_exists().map_err(err)? {
+        return Err("legacy state ownership marker; manual recovery required".into());
+    }
+    recover_marker(&marker)?;
     let socket = dir.join("runner.sock");
     match fs::symlink_metadata(&socket) {
         Ok(m) if m.file_type().is_socket() => fs::remove_file(&socket).map_err(err)?,

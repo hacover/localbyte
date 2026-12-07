@@ -54,12 +54,12 @@ fn cleanup_error_blocks_replacement() {
         daemon.wait().unwrap();
         panic!("start failed: {started}");
     }
-    let marker = std::path::Path::new(common::MARKER);
-    fs::remove_file(marker).unwrap();
-    fs::create_dir(marker).unwrap();
+    let marker = common::marker();
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
     let stopped = request(json!({"protocol":1,"op":"stop","timeout_ms":100}));
     let replacement = request(launch);
-    fs::remove_dir(marker).unwrap();
+    fs::remove_dir(&marker).unwrap();
     let shutdown = request(json!({"protocol":1,"op":"shutdown","timeout_ms":0}));
     daemon.wait().unwrap();
     assert_eq!(stopped["ok"], false);

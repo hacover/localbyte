@@ -171,15 +171,88 @@ fn container_singleton_across_state_directories_and_restart() {
         assert!(r.child.wait().unwrap().success());
     }
     // Changing state directory also cannot bypass crash uncertainty after exit.
-    fs::write(common::MARKER, "simulated uncertain ownership").unwrap();
+    fs::write(common::marker(), "simulated uncertain ownership").unwrap();
     let blocked = Command::new(&r.bin)
         .arg("daemon")
         .arg(original.path())
         .output()
         .unwrap();
-    fs::remove_file(common::MARKER).unwrap();
+    fs::remove_file(common::marker()).unwrap();
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("manual recovery"));
+}
+
+#[test]
+fn verified_lifetime_recovery_requires_explicit_daemon_and_keeps_singleton() {
+    let mut r = Runner::new();
+    assert!(
+        r.request(json!({"protocol":1,"op":"shutdown","timeout_ms":0}))
+            .ok
+    );
+    assert!(r.child.wait().unwrap().success());
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let ns = fs::read_link("/proc/self/ns/pid").unwrap();
+    let stat = fs::read_to_string("/proc/1/stat").unwrap();
+    let start: u64 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    fs::write(
+        common::marker(),
+        format!(
+            "localbyte-lifetime-v1 {} {} {}\n",
+            boot.trim(),
+            ns.display(),
+            start
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(common::marker(), fs::Permissions::from_mode(0o600)).unwrap();
+    let blocked = Command::new(&r.bin)
+        .arg("daemon")
+        .arg(r.dir.path())
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("may still have workloads"));
+    assert!(common::marker().exists());
+    // No daemon is launched merely by creating a marker or stale socket.
+    assert!(!r.dir.path().join("runner.sock").exists());
+    fs::write(
+        common::marker(),
+        format!(
+            "localbyte-lifetime-v1 {} {} {}\n",
+            boot.trim(),
+            ns.display(),
+            start + 1
+        ),
+    )
+    .unwrap();
+    r.child = Command::new(&r.bin)
+        .arg("daemon")
+        .arg(r.dir.path())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !r.dir.path().join("runner.sock").exists() {
+        assert!(r.child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!common::marker().exists());
+    assert_eq!(r.status().state, "stopped");
+    let duplicate = Command::new(&r.bin)
+        .arg("daemon")
+        .arg(r.dir.path())
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("lock held"));
 }
 
 #[test]
@@ -286,7 +359,7 @@ fn daemon_sigterm_cleans_owned_workload() {
     assert!(r.child.wait().unwrap().success());
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     assert!(!r.dir.path().join("runner.sock").exists());
-    assert!(!std::path::Path::new(common::MARKER).exists());
+    assert!(!common::marker().exists());
 }
 
 #[test]
@@ -334,13 +407,13 @@ fn wire_bounds_timeout_busy_and_uncertain_ownership() {
     );
     r.child.wait().unwrap();
     // Simulate crash residue WITHOUT orphaning a real workload.
-    fs::write(common::MARKER, "simulated crash").unwrap();
+    fs::write(common::marker(), "simulated crash").unwrap();
     let blocked = Command::new(&r.bin)
         .arg("daemon")
         .arg(r.dir.path())
         .output()
         .unwrap();
     assert!(!blocked.status.success());
-    fs::remove_file(common::MARKER).unwrap();
+    fs::remove_file(common::marker()).unwrap();
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("manual recovery"));
 }

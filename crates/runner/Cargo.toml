@@ -4,11 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Explicitly opt in to an isolated runtime for integration tests; production
+# builds never accept an environment override for the singleton directory.
+test-runtime = []
+
 [dependencies]
 localbyte-protocol = { path = "../protocol" }
 serde_json.workspace = true
 libc.workspace = true
 signal-hook = "0.3"
+
+[[test]]
+name = "cleanup"
+required-features = ["test-runtime"]
+
+[[test]]
+name = "lifecycle"
+required-features = ["test-runtime"]
 
 [dev-dependencies]
 tempfile = "3"

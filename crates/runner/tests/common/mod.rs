@@ -3,11 +3,22 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
-pub const MARKER: &str = "/tmp/localbyte-runner/ownership.uncertain";
-
-// Serialize ALL integration test binaries/threads around the real production
-// singleton. No alternate lock name, env override, or production bypass exists.
-// This separate test-only gate never opens or changes the runner's lock inode.
+pub fn marker() -> std::path::PathBuf {
+    runtime().join("ownership.uncertain")
+}
+fn runtime() -> &'static std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root =
+            std::env::temp_dir().join(format!("localbyte-runner-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        root
+    })
+}
+// All test runner subprocesses inherit this isolated path. Production builds
+// ignore the override entirely. Serialize tests within each binary.
 pub fn serialize() -> File {
     let file = OpenOptions::new()
         .read(true)
@@ -16,8 +27,9 @@ pub fn serialize() -> File {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open("/tmp/localbyte-runner-tests.lock")
+        .open(runtime().join("tests.lock"))
         .unwrap();
     assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    unsafe { std::env::set_var("LOCALBYTE_TEST_RUNTIME_DIR", runtime()) };
     file
 }

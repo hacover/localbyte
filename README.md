@@ -380,13 +380,19 @@ an uncertain outcome, query status instead of blindly resending start.
   `/proc` access/kill/cleanup errors are surfaced and do not authorize replacement.
 - A persistent `/tmp/localbyte-runner/ownership.uncertain` marker is created and synced **before**
   spawn and removed only after confirmed cleanup (or known spawn failure).
-  Another daemon refuses to start if a crashed runner left this marker, even
-  when it is given a different state directory. Legacy state-local markers are
-  also refused when the supplied state path contains one. This
-  deliberately trades availability for safety: it never adopts or signals a
-  process from a stale PID file. SIGTERM/SIGINT of the daemon attempt bounded
-  cleanup; SIGKILL cannot. Reconnecting clients are supported, runner crash
-  recovery/adoption is not.
+  On an explicit Start, a replacement daemon holds both singleton locks and
+  verifies the marker's boot ID, PID namespace identity and namespace init
+  process start time. Only a different verified lifetime permits removal of a
+  well-formed marker: the old namespace has ended, so its workloads cannot
+  survive. A crash within the same lifetime remains blocked, even if the
+  workload appears absent; no stale PID is signaled or adopted. Legacy markers
+  (including state-local ones), malformed markers and inconclusive checks
+  require separately approved manual migration. Existing legacy installations
+  cannot recover automatically. No inference is launched on reboot or dashboard
+  startup. SIGTERM/SIGINT attempt bounded cleanup; SIGKILL cannot.
+  Runner integration tests use a separate runtime and must be run with
+  `cargo test -p localbyte-runner --features test-runtime`; production builds
+  ignore the test-only directory override.
 - The container singleton is a nonblocking exclusive `flock` on the **fixed**
   `/tmp/localbyte-runner/runner.lock`, independent of caller-selected state paths.
   The runtime directory is created 0700 and must be owned by the exec user; its
